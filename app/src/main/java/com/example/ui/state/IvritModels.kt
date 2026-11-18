@@ -70,12 +70,28 @@ sealed interface LiveVoiceState {
     data class Error(val message: String) : LiveVoiceState
 }
 
+data class PronunciationAttempt(
+    val id: String,
+    val wordId: String,
+    val hebrewWord: String,
+    val transliteration: String,
+    val score: Int,
+    val passed: Boolean,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
 data class PracticePronunciationState(
     val selectedWord: HebrewWordEntity? = null,
     val isRecording: Boolean = false,
     val isEvaluating: Boolean = false,
+    val liveAmplitude: Float = 0f,
+    val recordingDurationMs: Long = 0L,
     val recognizedTranscript: String? = null,
+    val streamingFeedback: String = "",
     val evaluation: PronunciationEvaluation? = null,
+    val hasRecordedAudio: Boolean = false,
+    val isPlayingUserRecording: Boolean = false,
+    val attemptHistory: List<PronunciationAttempt> = emptyList(),
     val errorMessage: String? = null
 )
 

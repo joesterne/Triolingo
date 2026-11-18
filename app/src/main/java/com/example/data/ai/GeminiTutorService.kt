@@ -27,12 +27,23 @@ import java.io.ByteArrayOutputStream
 
 private const val TAG = "GeminiTutorService"
 
+data class SyllableFeedback(
+    val syllable: String,
+    val status: String,
+    val note: String
+)
+
 data class PronunciationEvaluation(
     val score: Int,
     val heardHebrew: String,
     val accurateSounds: String,
     val improvementTip: String,
-    val passed: Boolean
+    val passed: Boolean,
+    val heardTransliteration: String = "",
+    val vowelAccuracy: Int = score,
+    val consonantAccuracy: Int = score,
+    val stressAccuracy: Int = score,
+    val syllableBreakdown: List<SyllableFeedback> = emptyList()
 )
 
 enum class TutorPersona(
@@ -79,7 +90,7 @@ class GeminiTutorService {
 
     private val fastLiteModel by lazy {
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = "gemini-3.1-flash-lite",
+            modelName = "gemini-3.5-flash-lite",
             generationConfig = generationConfig {
                 temperature = 0.4f
                 maxOutputTokens = 220
@@ -88,13 +99,38 @@ class GeminiTutorService {
     }
 
     private val pronunciationEvalModel by lazy {
+        val syllableSchema = Schema.obj(
+            properties = mapOf(
+                "syllable" to Schema.string(description = "Syllable in transliteration and Hebrew"),
+                "status" to Schema.enumeration(
+                    values = listOf("ACCURATE", "APPROXIMATE", "NEEDS_WORK"),
+                    description = "Accuracy status for this syllable"
+                ),
+                "note" to Schema.string(description = "Brief phonetic feedback for this syllable")
+            )
+        )
         val evalSchema = Schema.obj(
             properties = mapOf(
-                "score" to Schema.integer(description = "Pronunciation accuracy score from 0 to 100"),
+                "score" to Schema.integer(description = "Overall pronunciation accuracy score from 0 to 100"),
                 "heardHebrew" to Schema.string(description = "Best Hebrew transcription of what the speaker said"),
+                "heardTransliteration" to Schema.string(description = "Phonetic transliteration of how the speaker sounded"),
+                "vowelAccuracy" to Schema.integer(description = "Hebrew vowel clarity score from 0 to 100"),
+                "consonantAccuracy" to Schema.integer(description = "Hebrew consonant and guttural clarity score from 0 to 100"),
+                "stressAccuracy" to Schema.integer(description = "Syllable stress placement score from 0 to 100"),
                 "accurateSounds" to Schema.string(description = "Short praise of sounds pronounced well"),
                 "improvementTip" to Schema.string(description = "Specific actionable tip on Hebrew vowels, stress, or gutturals"),
-                "passed" to Schema.boolean(description = "True if score >= 65")
+                "passed" to Schema.boolean(description = "True if score >= 65"),
+                "syllableBreakdown" to Schema.array(
+                    items = syllableSchema,
+                    description = "Syllable-by-syllable accuracy breakdown of the target Hebrew word"
+                )
+            ),
+            optionalProperties = listOf(
+                "heardTransliteration",
+                "vowelAccuracy",
+                "consonantAccuracy",
+                "stressAccuracy",
+                "syllableBreakdown"
             )
         )
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
@@ -148,7 +184,7 @@ class GeminiTutorService {
     }
 
     /**
-     * Low-latency mnemonic & root hint using gemini-3.1-flash-lite.
+     * Low-latency mnemonic & root hint using gemini-3.5-flash-lite.
      */
     suspend fun fetchQuickWordHint(hebrew: String, transliteration: String, english: String): String {
         val prompt = """
@@ -163,8 +199,35 @@ class GeminiTutorService {
     }
 
     /**
+     * Streams real-time spoken pronunciation coaching from Firebase.ai (gemini-3.8-flash)
+     * immediately as tokens arrive so the learner receives low-latency feedback.
+     */
+    fun streamPronunciationCoaching(
+        wavBytes: ByteArray,
+        targetHebrew: String,
+        transliteration: String,
+        english: String,
+        recognizedTranscript: String?
+    ): Flow<String> {
+        val promptText = buildString {
+            append("You are Morah Tamar, a real-time Israeli Hebrew pronunciation coach. ")
+            append("Listen to the learner's recording attempting to say \"$targetHebrew\" ($transliteration, meaning \"$english\"). ")
+            if (!recognizedTranscript.isNullOrBlank()) {
+                append("On-device recognizer heard: \"$recognizedTranscript\". ")
+            }
+            append("Give a warm, immediate 2-sentence real-time coaching response on their vowel clarity, guttural/consonant sound, and syllable stress.")
+        }
+        return generalTutorModel.generateContentStream(
+            content {
+                inlineData(wavBytes, "audio/wav")
+                text(promptText)
+            }
+        ).map { chunk -> chunk.text.orEmpty() }
+    }
+
+    /**
      * Evaluates spoken Hebrew audio WAV bytes + optional on-device SpeechRecognizer transcript
-     * using structured JSON output.
+     * using structured JSON output via Firebase.ai.
      */
     suspend fun evaluatePronunciation(
         wavBytes: ByteArray,
@@ -181,11 +244,11 @@ class GeminiTutorService {
                 append("Device speech recognition transcribed: \"$recognizedTranscript\". ")
             }
             append("Listen carefully to the attached audio recording. ")
-            append("Evaluate vowel clarity, syllable stress, and Hebrew consonants (like ח, ע, ר, צ). ")
+            append("Evaluate overall accuracy (0-100), vowel clarity (0-100), consonant/guttural precision (0-100), and syllable stress (0-100), plus a syllable-by-syllable breakdown. ")
             append("If the audio is silent or unrelated speech, give a low score and politely ask them to try again.")
         }
 
-        val response = withTimeout(45_000L) {
+        val response = withTimeout(60_000L) {
             pronunciationEvalModel.generateContent(
                 content {
                     inlineData(wavBytes, "audio/wav")
@@ -196,12 +259,40 @@ class GeminiTutorService {
         val rawJson = response.text ?: throw IllegalStateException("Empty pronunciation evaluation response.")
         val obj = JSONObject(rawJson)
         val score = obj.optInt("score", 0).coerceIn(0, 100)
+        val vowelAcc = obj.optInt("vowelAccuracy", score).coerceIn(0, 100)
+        val consonantAcc = obj.optInt("consonantAccuracy", score).coerceIn(0, 100)
+        val stressAcc = obj.optInt("stressAccuracy", score).coerceIn(0, 100)
+
+        val syllables = buildList {
+            val arr = obj.optJSONArray("syllableBreakdown")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val syl = item.optString("syllable").trim()
+                    if (syl.isNotEmpty()) {
+                        add(
+                            SyllableFeedback(
+                                syllable = syl,
+                                status = item.optString("status", "ACCURATE"),
+                                note = item.optString("note", "")
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
         return PronunciationEvaluation(
             score = score,
             heardHebrew = obj.optString("heardHebrew", recognizedTranscript.orEmpty()),
             accurateSounds = obj.optString("accurateSounds", "Good effort!"),
             improvementTip = obj.optString("improvementTip", "Listen once more to the stress and repeat."),
-            passed = obj.optBoolean("passed", score >= 65)
+            passed = obj.optBoolean("passed", score >= 65),
+            heardTransliteration = obj.optString("heardTransliteration", transliteration),
+            vowelAccuracy = vowelAcc,
+            consonantAccuracy = consonantAcc,
+            stressAccuracy = stressAcc,
+            syllableBreakdown = syllables
         )
     }
 

@@ -11,12 +11,16 @@ import android.media.MediaRecorder
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 
 private const val TAG = "AudioHelpers"
 
@@ -33,9 +37,12 @@ class HebrewAudioPlayer(context: Context) {
         }
     }
 
-    suspend fun playPcm24k(pcmBytes: ByteArray) = withContext(Dispatchers.IO) {
+    suspend fun playPcm24k(pcmBytes: ByteArray) = playPcm(pcmBytes, sampleRate = 24000)
+
+    suspend fun playPcm16k(pcmBytes: ByteArray) = playPcm(pcmBytes, sampleRate = 16000)
+
+    private suspend fun playPcm(pcmBytes: ByteArray, sampleRate: Int) = withContext(Dispatchers.IO) {
         if (pcmBytes.isEmpty()) return@withContext
-        val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -99,7 +106,14 @@ class AudioRecorderHelper {
     private val isRecording = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private val pcmStream = ByteArrayOutputStream()
+    private var lastRecordedPcm: ByteArray = ByteArray(0)
     private var recordThread: Thread? = null
+
+    private val _amplitudeFlow = MutableStateFlow(0f)
+    val amplitudeFlow: StateFlow<Float> = _amplitudeFlow.asStateFlow()
+
+    private val _recordingDurationMsFlow = MutableStateFlow(0L)
+    val recordingDurationMsFlow: StateFlow<Long> = _recordingDurationMsFlow.asStateFlow()
 
     @SuppressLint("MissingPermission")
     fun startRecording(): Boolean {
@@ -124,10 +138,15 @@ class AudioRecorderHelper {
             return false
         }
 
-        pcmStream.reset()
+        synchronized(pcmStream) {
+            pcmStream.reset()
+        }
+        _amplitudeFlow.value = 0f
+        _recordingDurationMsFlow.value = 0L
         audioRecord = recorder
         isRecording.set(true)
         recorder.startRecording()
+        val startTimeMs = System.currentTimeMillis()
 
         recordThread = Thread {
             val buffer = ByteArray(minBuf)
@@ -137,8 +156,11 @@ class AudioRecorderHelper {
                     synchronized(pcmStream) {
                         pcmStream.write(buffer, 0, read)
                     }
+                    _amplitudeFlow.value = computeNormalizedAmplitude(buffer, read)
+                    _recordingDurationMsFlow.value = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(0L)
                 }
             }
+            _amplitudeFlow.value = 0f
         }.apply { start() }
 
         return true
@@ -157,9 +179,30 @@ class AudioRecorderHelper {
         }
         audioRecord = null
         recordThread = null
+        _amplitudeFlow.value = 0f
 
         val pcmData = synchronized(pcmStream) { pcmStream.toByteArray() }
+        lastRecordedPcm = pcmData
         return encodeWavHeader(pcmData, sampleRate = 16000, channels = 1, bitsPerSample = 16)
+    }
+
+    fun getLastRecordedPcm(): ByteArray = lastRecordedPcm
+
+    private fun computeNormalizedAmplitude(buffer: ByteArray, bytesRead: Int): Float {
+        val sampleCount = bytesRead / 2
+        if (sampleCount <= 0) return 0f
+        var sumSquares = 0.0
+        var i = 0
+        while (i + 1 < bytesRead) {
+            val low = buffer[i].toInt() and 0xFF
+            val high = buffer[i + 1].toInt()
+            val sample = (high shl 8) or low
+            val normalized = sample / 32768.0
+            sumSquares += normalized * normalized
+            i += 2
+        }
+        val rms = sqrt(sumSquares / sampleCount).toFloat()
+        return (rms * 3.5f).coerceIn(0f, 1f)
     }
 
     private fun encodeWavHeader(

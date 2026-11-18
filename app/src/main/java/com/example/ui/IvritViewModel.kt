@@ -28,11 +28,13 @@ import com.example.ui.state.ExerciseType
 import com.example.ui.state.LessonExercise
 import com.example.ui.state.LessonSessionState
 import com.example.ui.state.PracticePronunciationState
+import com.example.ui.state.PronunciationAttempt
 import com.example.ui.state.UiState
 import com.example.ui.theme.ThemeMode
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +45,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 private const val TAG = "IvritViewModel"
 
@@ -538,8 +541,51 @@ class IvritViewModel(
     // --- Daily Pronunciation Practice Studio ---
 
     fun selectPracticeWord(word: HebrewWordEntity) {
-        _practiceState.update {
-            PracticePronunciationState(selectedWord = word)
+        _practiceState.update { prev ->
+            PracticePronunciationState(
+                selectedWord = word,
+                hasRecordedAudio = prev.hasRecordedAudio,
+                attemptHistory = prev.attemptHistory
+            )
+        }
+    }
+
+    fun selectNextPracticeWord() {
+        val words = allWords.value
+        if (words.isEmpty()) return
+        val currentId = _practiceState.value.selectedWord?.wordId
+        val idx = words.indexOfFirst { it.wordId == currentId }
+        val nextWord = if (idx in words.indices) {
+            words[(idx + 1) % words.size]
+        } else {
+            words.first()
+        }
+        selectPracticeWord(nextWord)
+    }
+
+    fun selectPreviousPracticeWord() {
+        val words = allWords.value
+        if (words.isEmpty()) return
+        val currentId = _practiceState.value.selectedWord?.wordId
+        val idx = words.indexOfFirst { it.wordId == currentId }
+        val prevWord = if (idx > 0) {
+            words[idx - 1]
+        } else {
+            words.last()
+        }
+        selectPracticeWord(prevWord)
+    }
+
+    fun playLastUserRecording() {
+        val pcmBytes = recorder.getLastRecordedPcm()
+        if (pcmBytes.isEmpty() || _practiceState.value.isPlayingUserRecording) return
+        viewModelScope.launch {
+            _practiceState.update { it.copy(isPlayingUserRecording = true) }
+            try {
+                audioPlayer.playPcm16k(pcmBytes)
+            } finally {
+                _practiceState.update { it.copy(isPlayingUserRecording = false) }
+            }
         }
     }
 
@@ -549,6 +595,9 @@ class IvritViewModel(
             _practiceState.update {
                 it.copy(
                     isRecording = true,
+                    liveAmplitude = 0f,
+                    recordingDurationMs = 0L,
+                    streamingFeedback = "",
                     evaluation = null,
                     errorMessage = null,
                     recognizedTranscript = null
@@ -564,14 +613,46 @@ class IvritViewModel(
     fun stopAndEvaluatePractice(recognizedTranscript: String?) {
         val word = _practiceState.value.selectedWord ?: allWords.value.firstOrNull() ?: return
         val wavBytes = recorder.stopAndBuildWav()
+        val hasAudio = recorder.getLastRecordedPcm().isNotEmpty()
         _practiceState.update {
             it.copy(
                 isRecording = false,
                 isEvaluating = true,
+                liveAmplitude = 0f,
+                hasRecordedAudio = hasAudio,
+                streamingFeedback = "",
                 recognizedTranscript = recognizedTranscript,
                 errorMessage = null
             )
         }
+
+        // Stream real-time coaching feedback tokens from Firebase AI SDK while structured evaluation runs
+        viewModelScope.launch {
+            val streamBuilder = StringBuilder()
+            try {
+                withTimeout(60_000L) {
+                    geminiService.streamPronunciationCoaching(
+                        wavBytes = wavBytes,
+                        targetHebrew = word.hebrewWithNiqqud,
+                        transliteration = word.transliteration,
+                        english = word.english,
+                        recognizedTranscript = recognizedTranscript
+                    ).collect { chunk ->
+                        if (chunk.isNotEmpty()) {
+                            streamBuilder.append(chunk)
+                            _practiceState.update { state ->
+                                state.copy(streamingFeedback = streamBuilder.toString().trim())
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Streaming pronunciation coaching finished with note: ${e.message}")
+            }
+        }
+
         viewModelScope.launch {
             try {
                 val eval = geminiService.evaluatePronunciation(
@@ -581,12 +662,25 @@ class IvritViewModel(
                     english = word.english,
                     recognizedTranscript = recognizedTranscript
                 )
-                _practiceState.update {
-                    it.copy(isEvaluating = false, evaluation = eval)
+                val attempt = PronunciationAttempt(
+                    id = "att_${System.currentTimeMillis()}",
+                    wordId = word.wordId,
+                    hebrewWord = word.hebrewWithNiqqud,
+                    transliteration = word.transliteration,
+                    score = eval.score,
+                    passed = eval.passed
+                )
+                _practiceState.update { state ->
+                    state.copy(
+                        isEvaluating = false,
+                        evaluation = eval,
+                        attemptHistory = (listOf(attempt) + state.attemptHistory).take(8)
+                    )
                 }
                 val xpAwarded = if (eval.passed) 12 else 4
                 localRepo.recordLocalWordReview(word.wordId, eval.passed)
-                streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
+                streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
+                refreshAchievements()
                 syncRepo.recordWordReview(
                     userId = currentUserId,
                     wordId = word.wordId,
@@ -595,6 +689,14 @@ class IvritViewModel(
                     pronunciationScore = eval.score,
                     xpAwarded = xpAwarded
                 )
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Pronunciation evaluation timed out", e)
+                _practiceState.update {
+                    it.copy(
+                        isEvaluating = false,
+                        errorMessage = "Pronunciation analysis timed out after 60 seconds. Please try again."
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

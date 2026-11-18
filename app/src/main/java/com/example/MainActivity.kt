@@ -371,7 +371,10 @@ private fun AuthenticatedIvritApp(
                                 onStartPracticeRecording = ivritViewModel::startPracticeRecording,
                                 onStopPracticeRecording = ivritViewModel::stopAndEvaluatePractice,
                                 onStartLiveCall = aiViewModel::startLiveConversation,
-                                onEndLiveCall = { aiViewModel.endLiveConversation() }
+                                onEndLiveCall = { aiViewModel.endLiveConversation() },
+                                onNextWord = ivritViewModel::selectNextPracticeWord,
+                                onPreviousWord = ivritViewModel::selectPreviousPracticeWord,
+                                onReplayUserRecording = ivritViewModel::playLastUserRecording
                             )
 
                             MainTab.TUTOR -> TutorChatScreen(
