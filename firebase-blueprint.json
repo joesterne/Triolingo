@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "UserStudyProfile": {
+      "title": "UserStudyProfile",
+      "description": "Cross-device Hebrew study profile tracking XP, streaks, mastered counts, and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "Learner display name." },
+        "xpTotal": { "type": "integer", "description": "Cumulative XP earned." },
+        "currentStreak": { "type": "integer", "description": "Current consecutive daily study streak." },
+        "longestStreak": { "type": "integer", "description": "Highest daily streak achieved." },
+        "dailyGoalXp": { "type": "integer", "description": "Target XP per day." },
+        "todayXp": { "type": "integer", "description": "XP earned on lastStudyDayKey." },
+        "lastStudyDayKey": { "type": "string", "description": "ISO date key yyyy-MM-dd of most recent study activity." },
+        "wordsMasteredCount": { "type": "integer", "description": "Total mastered Hebrew words." },
+        "totalReviewsCount": { "type": "integer", "description": "Total word reviews completed." },
+        "themePreference": {
+          "type": "string",
+          "enum": ["SYSTEM", "LIGHT", "DARK"],
+          "description": "Preferred study theme."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "xpTotal",
+        "currentStreak",
+        "longestStreak",
+        "dailyGoalXp",
+        "todayXp",
+        "lastStudyDayKey",
+        "wordsMasteredCount",
+        "totalReviewsCount",
+        "themePreference",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WordProgressDoc": {
+      "title": "WordProgressDoc",
+      "description": "Spaced-repetition mastery, review frequency, and pronunciation best score per Hebrew word.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "wordId": { "type": "string", "description": "Curriculum word identifier." },
+        "hebrewText": { "type": "string", "description": "Hebrew word text." },
+        "masteryLevel": { "type": "integer", "description": "Mastery tier from 0 to 5." },
+        "mastered": { "type": "boolean", "description": "True when masteryLevel >= 4." },
+        "reviewCount": { "type": "integer", "description": "Total number of times reviewed." },
+        "correctCount": { "type": "integer", "description": "Total number of accurate reviews." },
+        "pronunciationBestScore": { "type": "integer", "description": "Best pronunciation accuracy 0-100." },
+        "lastReviewedDayKey": { "type": "string", "description": "ISO date key of last review." },
+        "nextReviewEpochMs": { "type": "integer", "description": "Scheduled next review timestamp in epoch millis." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
+      },
+      "required": [
+        "userId",
+        "wordId",
+        "hebrewText",
+        "masteryLevel",
+        "mastered",
+        "reviewCount",
+        "correctCount",
+        "pronunciationBestScore",
+        "lastReviewedDayKey",
+        "nextReviewEpochMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LessonProgressDoc": {
+      "title": "LessonProgressDoc",
+      "description": "Completion state and score for a Hebrew curriculum lesson.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "lessonId": { "type": "string", "description": "Curriculum lesson identifier." },
+        "completed": { "type": "boolean", "description": "Whether the lesson has been completed." },
+        "bestScorePercent": { "type": "integer", "description": "Best score percentage 0-100." },
+        "xpEarned": { "type": "integer", "description": "Cumulative XP earned in this lesson." },
+        "completionsCount": { "type": "integer", "description": "Number of times completed." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
+      },
+      "required": [
+        "userId",
+        "lessonId",
+        "completed",
+        "bestScorePercent",
+        "xpEarned",
+        "completionsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyActivityDoc": {
+      "title": "StudyActivityDoc",
+      "description": "Daily study activity rollups for streak and review-frequency analytics.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "dayKey": { "type": "string", "description": "Date key yyyy-MM-dd." },
+        "xpEarned": { "type": "integer", "description": "XP earned on this date." },
+        "reviewsCompleted": { "type": "integer", "description": "Word reviews completed on this date." },
+        "lessonsCompleted": { "type": "integer", "description": "Lessons completed on this date." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
+      },
+      "required": [
+        "userId",
+        "dayKey",
+        "xpEarned",
+        "reviewsCompleted",
+        "lessonsCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserStudyProfile" },
+      "description": "Per-user Hebrew learning profile and streak metrics."
+    },
+    "/users/{userId}/wordProgress/{wordId}": {
+      "schema": { "$ref": "#/entities/WordProgressDoc" },
+      "description": "Per-word mastery and pronunciation review frequency synced across devices."
+    },
+    "/users/{userId}/lessonProgress/{lessonId}": {
+      "schema": { "$ref": "#/entities/LessonProgressDoc" },
+      "description": "Per-lesson completion and best score synced across devices."
+    },
+    "/users/{userId}/studyActivity/{dayKey}": {
+      "schema": { "$ref": "#/entities/StudyActivityDoc" },
+      "description": "Daily XP and review frequency activity logs."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "IvritQuest",
+  "description": "Gamified Hebrew vocabulary and pronunciation learning app with streaks, speech verification, AI tutor and live voice practice, offline lessons, dark mode, and cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,204 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserStudyProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() <= 80 &&
+             data.xpTotal is int && data.xpTotal >= 0 && data.xpTotal <= 10000000 &&
+             data.currentStreak is int && data.currentStreak >= 0 && data.currentStreak <= 36500 &&
+             data.longestStreak is int && data.longestStreak >= 0 && data.longestStreak <= 36500 &&
+             data.dailyGoalXp is int && data.dailyGoalXp >= 10 && data.dailyGoalXp <= 500 &&
+             data.todayXp is int && data.todayXp >= 0 && data.todayXp <= 100000 &&
+             data.lastStudyDayKey is string && data.lastStudyDayKey.size() <= 16 &&
+             data.wordsMasteredCount is int && data.wordsMasteredCount >= 0 && data.wordsMasteredCount <= 50000 &&
+             data.totalReviewsCount is int && data.totalReviewsCount >= 0 && data.totalReviewsCount <= 1000000 &&
+             data.themePreference in ['SYSTEM', 'LIGHT', 'DARK'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWordProgress(data, userId, wordId) {
+      return data.userId is string && data.userId == userId &&
+             data.wordId is string && data.wordId == wordId && data.wordId.size() <= 128 &&
+             data.hebrewText is string && data.hebrewText.size() >= 1 && data.hebrewText.size() <= 120 &&
+             data.masteryLevel is int && data.masteryLevel >= 0 && data.masteryLevel <= 5 &&
+             data.mastered is bool &&
+             data.reviewCount is int && data.reviewCount >= 0 && data.reviewCount <= 100000 &&
+             data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 100000 &&
+             data.pronunciationBestScore is int && data.pronunciationBestScore >= 0 && data.pronunciationBestScore <= 100 &&
+             data.lastReviewedDayKey is string && data.lastReviewedDayKey.size() <= 16 &&
+             data.nextReviewEpochMs is int && data.nextReviewEpochMs >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLessonProgress(data, userId, lessonId) {
+      return data.userId is string && data.userId == userId &&
+             data.lessonId is string && data.lessonId == lessonId && data.lessonId.size() <= 128 &&
+             data.completed is bool &&
+             data.bestScorePercent is int && data.bestScorePercent >= 0 && data.bestScorePercent <= 100 &&
+             data.xpEarned is int && data.xpEarned >= 0 && data.xpEarned <= 100000 &&
+             data.completionsCount is int && data.completionsCount >= 0 && data.completionsCount <= 10000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStudyActivity(data, userId, dayKey) {
+      return data.userId is string && data.userId == userId &&
+             data.dayKey is string && data.dayKey == dayKey && data.dayKey.size() >= 1 && data.dayKey.size() <= 16 &&
+             data.xpEarned is int && data.xpEarned >= 0 && data.xpEarned <= 100000 &&
+             data.reviewsCompleted is int && data.reviewsCompleted >= 0 && data.reviewsCompleted <= 10000 &&
+             data.lessonsCompleted is int && data.lessonsCompleted >= 0 && data.lessonsCompleted <= 1000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'xpTotal', 'currentStreak', 'longestStreak',
+                         'dailyGoalXp', 'todayXp', 'lastStudyDayKey', 'wordsMasteredCount',
+                         'totalReviewsCount', 'themePreference', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'xpTotal', 'currentStreak', 'longestStreak',
+                         'dailyGoalXp', 'todayXp', 'lastStudyDayKey', 'wordsMasteredCount',
+                         'totalReviewsCount', 'themePreference', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserStudyProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserStudyProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'displayName', 'xpTotal', 'currentStreak', 'longestStreak',
+                           'dailyGoalXp', 'todayXp', 'lastStudyDayKey', 'wordsMasteredCount',
+                           'totalReviewsCount', 'themePreference', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /wordProgress/{wordId} {
+        allow get: if isOwner(userId) && isValidId(wordId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(wordId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'wordId', 'hebrewText', 'masteryLevel', 'mastered',
+                           'reviewCount', 'correctCount', 'pronunciationBestScore',
+                           'lastReviewedDayKey', 'nextReviewEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'wordId', 'hebrewText', 'masteryLevel', 'mastered',
+                           'reviewCount', 'correctCount', 'pronunciationBestScore',
+                           'lastReviewedDayKey', 'nextReviewEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidWordProgress(incoming(), userId, wordId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(wordId) &&
+                         isValidWordProgress(incoming(), userId, wordId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().wordId == existing().wordId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'hebrewText', 'masteryLevel', 'mastered', 'reviewCount', 'correctCount',
+                           'pronunciationBestScore', 'lastReviewedDayKey', 'nextReviewEpochMs', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(wordId);
+      }
+
+      match /lessonProgress/{lessonId} {
+        allow get: if isOwner(userId) && isValidId(lessonId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(lessonId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'lessonId', 'completed', 'bestScorePercent',
+                           'xpEarned', 'completionsCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'lessonId', 'completed', 'bestScorePercent',
+                           'xpEarned', 'completionsCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLessonProgress(incoming(), userId, lessonId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(lessonId) &&
+                         isValidLessonProgress(incoming(), userId, lessonId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().lessonId == existing().lessonId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'completed', 'bestScorePercent', 'xpEarned', 'completionsCount', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(lessonId);
+      }
+
+      match /studyActivity/{dayKey} {
+        allow get: if isOwner(userId) && isValidId(dayKey);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(dayKey) &&
+                         incoming().keys().hasAll([
+                           'userId', 'dayKey', 'xpEarned', 'reviewsCompleted',
+                           'lessonsCompleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'dayKey', 'xpEarned', 'reviewsCompleted',
+                           'lessonsCompleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidStudyActivity(incoming(), userId, dayKey);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(dayKey) &&
+                         isValidStudyActivity(incoming(), userId, dayKey) &&
+                         incoming().userId == existing().userId &&
+                         incoming().dayKey == existing().dayKey &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'xpEarned', 'reviewsCompleted', 'lessonsCompleted', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(dayKey);
+      }
+    }
+  }
+}

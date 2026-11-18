@@ -1,0 +1,677 @@
+package com.example.ui
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AudioRecorderHelper
+import com.example.data.ai.GeminiTutorService
+import com.example.data.ai.HebrewAudioPlayer
+import com.example.data.ai.PronunciationEvaluation
+import com.example.data.local.AchievementBadgeEntity
+import com.example.data.local.DailyStreakState
+import com.example.data.local.HebrewLessonEntity
+import com.example.data.local.HebrewUnitEntity
+import com.example.data.local.HebrewWordEntity
+import com.example.data.local.LocalCurriculumRepository
+import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.StudyPreferences
+import com.example.data.local.ThemePreferencesRepository
+import com.example.data.remote.FirestoreSyncRepository
+import com.example.data.remote.LessonProgressDoc
+import com.example.data.remote.StudyActivityDoc
+import com.example.data.remote.UserStudyProfile
+import com.example.data.remote.WordProgressDoc
+import com.example.ui.state.ExerciseType
+import com.example.ui.state.LessonExercise
+import com.example.ui.state.LessonSessionState
+import com.example.ui.state.PracticePronunciationState
+import com.example.ui.state.UiState
+import com.example.ui.theme.ThemeMode
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val TAG = "IvritViewModel"
+
+class IvritViewModel(
+    private val appContext: Context,
+    private val currentUserId: String,
+    private val displayName: String,
+    private val localRepo: LocalCurriculumRepository,
+    private val syncRepo: FirestoreSyncRepository,
+    private val prefsRepo: ThemePreferencesRepository,
+    private val geminiService: GeminiTutorService,
+    private val audioPlayer: HebrewAudioPlayer,
+    private val streakRepo: StreakDataStoreRepository = StreakDataStoreRepository(appContext)
+) : ViewModel() {
+
+    private val recorder = AudioRecorderHelper()
+
+    val units: StateFlow<List<HebrewUnitEntity>> = localRepo.units
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val lessons: StateFlow<List<HebrewLessonEntity>> = localRepo.lessons
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val allWords: StateFlow<List<HebrewWordEntity>> = localRepo.allWords
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val _vocabSearchQuery = MutableStateFlow("")
+    val vocabSearchQuery: StateFlow<String> = _vocabSearchQuery.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val filteredVocabularyWords: StateFlow<List<HebrewWordEntity>> = _vocabSearchQuery
+        .flatMapLatest { query -> localRepo.searchVocabularyWords(query) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val achievements: StateFlow<List<AchievementBadgeEntity>> = localRepo.achievements
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val preferences: StateFlow<StudyPreferences> = prefsRepo.preferencesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), StudyPreferences())
+
+    val streakState: StateFlow<DailyStreakState> = streakRepo.streakStateFlow
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000L),
+            DailyStreakState(
+                recentWeekDays = StreakDataStoreRepository.buildRecentWeekDays(
+                    todayKey = StreakDataStoreRepository.currentDayKey(),
+                    completedDayKeys = emptySet()
+                )
+            )
+        )
+
+    val profileState: StateFlow<UiState<UserStudyProfile?>> = syncRepo.observeProfile(currentUserId)
+        .map<UserStudyProfile?, UiState<UserStudyProfile?>> { UiState.Success(it) }
+        .catch { error -> emit(unwrapFirestoreError(error, "Failed to sync profile")) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    val wordProgressState: StateFlow<UiState<List<WordProgressDoc>>> =
+        syncRepo.observeWordProgress(currentUserId)
+            .map<List<WordProgressDoc>, UiState<List<WordProgressDoc>>> { UiState.Success(it) }
+            .catch { error -> emit(unwrapFirestoreError(error, "Failed to sync word mastery")) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    val lessonProgressState: StateFlow<UiState<List<LessonProgressDoc>>> =
+        syncRepo.observeLessonProgress(currentUserId)
+            .map<List<LessonProgressDoc>, UiState<List<LessonProgressDoc>>> { UiState.Success(it) }
+            .catch { error -> emit(unwrapFirestoreError(error, "Failed to sync lesson progress")) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    val activityState: StateFlow<UiState<List<StudyActivityDoc>>> =
+        syncRepo.observeStudyActivity(currentUserId)
+            .map<List<StudyActivityDoc>, UiState<List<StudyActivityDoc>>> { UiState.Success(it) }
+            .catch { error -> emit(unwrapFirestoreError(error, "Failed to sync study activity")) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    private val _lessonSession = MutableStateFlow<LessonSessionState?>(null)
+    val lessonSession: StateFlow<LessonSessionState?> = _lessonSession.asStateFlow()
+
+    private val _practiceState = MutableStateFlow(PracticePronunciationState())
+    val practiceState: StateFlow<PracticePronunciationState> = _practiceState.asStateFlow()
+
+    private val _isAudioPlaying = MutableStateFlow(false)
+    val isAudioPlaying: StateFlow<Boolean> = _isAudioPlaying.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _isOnline = MutableStateFlow(checkOnline())
+    val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            localRepo.ensureSeeded()
+            streakRepo.validateStreakForToday()
+            refreshAchievements()
+            val prefs = preferences.value
+            syncRepo.ensureUserProfile(
+                userId = currentUserId,
+                displayName = displayName,
+                themePreference = prefs.themeMode.name,
+                dailyGoalXp = prefs.dailyGoalXp
+            )
+        }
+        viewModelScope.launch {
+            profileState.collect { state ->
+                val prof = (state as? UiState.Success)?.data ?: return@collect
+                val activityDays = ((activityState.value as? UiState.Success)?.data ?: emptyList())
+                    .map { it.dayKey }
+                    .toSet()
+                streakRepo.syncWithCloudProfile(
+                    cloudCurrentStreak = prof.currentStreak.toInt(),
+                    cloudLongestStreak = prof.longestStreak.toInt(),
+                    cloudLastStudyDayKey = prof.lastStudyDayKey,
+                    cloudTodayXp = prof.todayXp.toInt(),
+                    cloudActivityDayKeys = activityDays
+                )
+                refreshAchievements()
+            }
+        }
+        viewModelScope.launch {
+            wordProgressState.collect { state ->
+                val list = (state as? UiState.Success)?.data ?: return@collect
+                localRepo.syncMasteryFromCloud(list)
+                refreshAchievements()
+            }
+        }
+    }
+
+    private suspend fun refreshAchievements() {
+        val cloudStreak = ((profileState.value as? UiState.Success)?.data?.longestStreak ?: 0L).toInt()
+        val bestConsecutiveDays = maxOf(
+            streakState.value.currentStreak,
+            maxOf(streakState.value.longestStreak, cloudStreak)
+        )
+        val cloudMasteryMap = ((wordProgressState.value as? UiState.Success)?.data ?: emptyList())
+            .associate { it.wordId to it.masteryLevel.toInt() }
+        val newlyUnlocked = localRepo.evaluateAndUnlockAchievements(
+            consecutiveLearningDays = bestConsecutiveDays,
+            cloudMasteryByWordId = cloudMasteryMap
+        )
+        if (newlyUnlocked.isNotEmpty()) {
+            val firstBadge = newlyUnlocked.first()
+            _statusBanner.value = "Achievement Unlocked: ${firstBadge.title} (${firstBadge.hebrewTitle})!"
+        }
+    }
+
+    private fun unwrapFirestoreError(error: Throwable, fallback: String): UiState.Error {
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val root = firestoreError ?: error
+        Log.w(TAG, fallback, root)
+        return UiState.Error(root.message ?: fallback)
+    }
+
+    fun refreshConnectivity() {
+        _isOnline.value = checkOnline()
+    }
+
+    private fun checkOnline(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    fun clearBanner() {
+        _statusBanner.value = null
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            prefsRepo.setThemeMode(mode)
+            syncRepo.updatePreferences(currentUserId, mode.name, preferences.value.dailyGoalXp)
+        }
+    }
+
+    fun toggleDarkMode(currentlyDark: Boolean = preferences.value.themeMode == ThemeMode.DARK) {
+        val next = if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK
+        setThemeMode(next)
+    }
+
+    fun toggleDynamicColor() {
+        viewModelScope.launch {
+            prefsRepo.setDynamicColor(!preferences.value.dynamicColor)
+        }
+    }
+
+    fun toggleNiqqud() {
+        viewModelScope.launch {
+            prefsRepo.setShowNiqqud(!preferences.value.showNiqqud)
+        }
+    }
+
+    fun setDailyGoalMinutes(minutes: Int) {
+        viewModelScope.launch {
+            val safeMinutes = minutes.coerceIn(5, 120)
+            val derivedXp = (safeMinutes * 5).coerceIn(10, 500)
+            prefsRepo.setDailyGoalMinutes(safeMinutes)
+            syncRepo.updatePreferences(currentUserId, preferences.value.themeMode.name, derivedXp)
+            _statusBanner.value = "Daily Hebrew goal saved: $safeMinutes min/day ($derivedXp XP)."
+        }
+    }
+
+    fun setDailyGoalXp(xp: Int) {
+        viewModelScope.launch {
+            prefsRepo.setDailyGoalXp(xp)
+            syncRepo.updatePreferences(currentUserId, preferences.value.themeMode.name, xp)
+        }
+    }
+
+    fun toggleOfflinePack() {
+        viewModelScope.launch {
+            val next = !preferences.value.offlinePackEnabled
+            prefsRepo.setOfflinePackEnabled(next)
+            localRepo.setOfflineCached(next)
+            _statusBanner.value = if (next) {
+                "All 10 Hebrew lessons cached for offline study."
+            } else {
+                "Offline cache flag cleared (bundled lessons remain accessible)."
+            }
+        }
+    }
+
+    fun speakHebrew(hebrewText: String) {
+        viewModelScope.launch {
+            if (_isAudioPlaying.value) return@launch
+            _isAudioPlaying.value = true
+            refreshConnectivity()
+            try {
+                if (_isOnline.value) {
+                    val pcm = geminiService.synthesizeHebrewSpeech(hebrewText)
+                    audioPlayer.playPcm24k(pcm)
+                } else {
+                    audioPlayer.speakOfflineFallback(hebrewText)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini TTS fallback to local TTS: ${e.message}")
+                audioPlayer.speakOfflineFallback(hebrewText)
+            } finally {
+                _isAudioPlaying.value = false
+            }
+        }
+    }
+
+    // --- Interactive Lesson Runner ---
+
+    fun startLesson(lesson: HebrewLessonEntity) {
+        viewModelScope.launch {
+            localRepo.ensureSeeded()
+            val lessonWords = localRepo.getWordsForLesson(lesson.lessonId)
+            val pool = allWords.value.ifEmpty { lessonWords }
+            if (lessonWords.isEmpty()) return@launch
+
+            val exercises = buildList {
+                lessonWords.forEachIndexed { idx, word ->
+                    val distractors = pool.filter { it.wordId != word.wordId }.shuffled().take(3)
+                    val options = (distractors + word).shuffled()
+                    val type = when (idx % 4) {
+                        0 -> ExerciseType.MEANING_PICK
+                        1 -> ExerciseType.LISTEN_AND_PICK
+                        2 -> ExerciseType.HEBREW_SCRIPT_PICK
+                        else -> ExerciseType.SPEAK_PRONOUNCE
+                    }
+                    val prompt = when (type) {
+                        ExerciseType.MEANING_PICK -> "What does this Hebrew word mean?"
+                        ExerciseType.LISTEN_AND_PICK -> "Listen and select the matching meaning"
+                        ExerciseType.HEBREW_SCRIPT_PICK -> "Which Hebrew word means \"${word.english}\"?"
+                        ExerciseType.SPEAK_PRONOUNCE -> "Read & pronounce this word aloud"
+                    }
+                    add(
+                        LessonExercise(
+                            id = "${lesson.lessonId}_ex_$idx",
+                            type = type,
+                            targetWord = word,
+                            options = options,
+                            promptText = prompt
+                        )
+                    )
+                }
+            }
+
+            _lessonSession.value = LessonSessionState(
+                lesson = lesson,
+                exercises = exercises
+            )
+            // Auto-speak first audio exercise if it is LISTEN_AND_PICK
+            exercises.firstOrNull()?.let { first ->
+                if (first.type == ExerciseType.LISTEN_AND_PICK) {
+                    speakHebrew(first.targetWord.hebrewWithNiqqud)
+                }
+            }
+        }
+    }
+
+    fun selectExerciseOption(wordId: String) {
+        _lessonSession.update { state ->
+            if (state == null || state.answerChecked) return@update state
+            state.copy(selectedWordId = wordId)
+        }
+    }
+
+    fun checkSelectedExercise() {
+        val state = _lessonSession.value ?: return
+        val ex = state.currentExercise ?: return
+        val selected = state.selectedWordId ?: return
+        val isCorrect = selected == ex.targetWord.wordId
+        val newHearts = if (isCorrect) state.heartsRemaining else (state.heartsRemaining - 1).coerceAtLeast(1)
+        val newCorrect = if (isCorrect) state.correctCount + 1 else state.correctCount
+
+        _lessonSession.value = state.copy(
+            answerChecked = true,
+            lastAnswerCorrect = isCorrect,
+            heartsRemaining = newHearts,
+            correctCount = newCorrect
+        )
+
+        viewModelScope.launch {
+            val xpAwarded = if (isCorrect) 5 else 1
+            localRepo.recordLocalWordReview(ex.targetWord.wordId, isCorrect)
+            streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
+            refreshAchievements()
+            syncRepo.recordWordReview(
+                userId = currentUserId,
+                wordId = ex.targetWord.wordId,
+                hebrewText = ex.targetWord.hebrewPlain,
+                isCorrect = isCorrect,
+                pronunciationScore = null,
+                xpAwarded = xpAwarded
+            )
+        }
+    }
+
+    fun recordQuickStreakCheckIn() {
+        viewModelScope.launch {
+            val updated = streakRepo.recordDailyStudyActivity(xpEarned = 10)
+            refreshAchievements()
+            val firstWord = allWords.value.firstOrNull()
+            if (firstWord != null) {
+                syncRepo.recordWordReview(
+                    userId = currentUserId,
+                    wordId = firstWord.wordId,
+                    hebrewText = firstWord.hebrewPlain,
+                    isCorrect = true,
+                    pronunciationScore = null,
+                    xpAwarded = 10
+                )
+            }
+            if (_statusBanner.value == null) {
+                _statusBanner.value = "Daily Hebrew streak saved! ${updated.currentStreak}-day streak active."
+            }
+        }
+    }
+
+    fun loadQuickHintForCurrentExercise() {
+        val state = _lessonSession.value ?: return
+        val ex = state.currentExercise ?: return
+        if (state.isLoadingHint) return
+
+        viewModelScope.launch {
+            _lessonSession.update { it?.copy(isLoadingHint = true) }
+            try {
+                val hint = geminiService.fetchQuickWordHint(
+                    hebrew = ex.targetWord.hebrewWithNiqqud,
+                    transliteration = ex.targetWord.transliteration,
+                    english = ex.targetWord.english
+                )
+                _lessonSession.update { it?.copy(isLoadingHint = false, quickHintText = hint) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _lessonSession.update {
+                    it?.copy(
+                        isLoadingHint = false,
+                        quickHintText = ex.targetWord.pronunciationTip
+                    )
+                }
+            }
+        }
+    }
+
+    fun startRecordingForLessonSpeech() {
+        if (!recorder.startRecording()) {
+            _statusBanner.value = "Could not open microphone. Please verify audio permission."
+        }
+    }
+
+    fun stopAndEvaluateLessonSpeech(recognizedTranscript: String?) {
+        val state = _lessonSession.value ?: return
+        val ex = state.currentExercise ?: return
+        val wavBytes = recorder.stopAndBuildWav()
+        viewModelScope.launch {
+            _lessonSession.update { it?.copy(isEvaluatingSpeech = true) }
+            try {
+                val eval = geminiService.evaluatePronunciation(
+                    wavBytes = wavBytes,
+                    targetHebrew = ex.targetWord.hebrewWithNiqqud,
+                    transliteration = ex.targetWord.transliteration,
+                    english = ex.targetWord.english,
+                    recognizedTranscript = recognizedTranscript
+                )
+                val passed = eval.passed || eval.score >= 65
+                _lessonSession.update {
+                    it?.copy(
+                        isEvaluatingSpeech = false,
+                        answerChecked = true,
+                        lastAnswerCorrect = passed,
+                        correctCount = if (passed) it.correctCount + 1 else it.correctCount,
+                        pronunciationEval = eval
+                    )
+                }
+                val xpAwarded = if (passed) 10 else 3
+                localRepo.recordLocalWordReview(ex.targetWord.wordId, passed)
+                streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
+                syncRepo.recordWordReview(
+                    userId = currentUserId,
+                    wordId = ex.targetWord.wordId,
+                    hebrewText = ex.targetWord.hebrewPlain,
+                    isCorrect = passed,
+                    pronunciationScore = eval.score,
+                    xpAwarded = xpAwarded
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Pronunciation check failed", e)
+                _lessonSession.update {
+                    it?.copy(
+                        isEvaluatingSpeech = false,
+                        answerChecked = true,
+                        lastAnswerCorrect = false,
+                        pronunciationEval = PronunciationEvaluation(
+                            score = 0,
+                            heardHebrew = recognizedTranscript.orEmpty(),
+                            accurateSounds = "Offline or connection unavailable",
+                            improvementTip = e.localizedMessage ?: "Connect online for Gemini accent scoring.",
+                            passed = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun advanceLessonExercise() {
+        val state = _lessonSession.value ?: return
+        val nextIdx = state.currentIndex + 1
+        if (nextIdx >= state.exercises.size) {
+            val total = state.exercises.size.coerceAtLeast(1)
+            val pct = ((state.correctCount * 100) / total).coerceIn(0, 100)
+            val xp = state.lesson.xpReward + (state.correctCount * 2)
+            _lessonSession.value = state.copy(isCompleted = true, xpEarned = xp)
+            viewModelScope.launch {
+                streakRepo.recordDailyStudyActivity(
+                    xpEarned = xp,
+                    minutesPracticed = state.lesson.estimatedMinutes.coerceAtLeast(1)
+                )
+                val res = syncRepo.recordLessonCompletion(
+                    userId = currentUserId,
+                    lessonId = state.lesson.lessonId,
+                    scorePercent = pct,
+                    xpEarned = xp
+                )
+                if (res.isFailure) {
+                    _statusBanner.value = "Saved locally; will sync to cloud when online."
+                }
+            }
+        } else {
+            _lessonSession.value = state.copy(
+                currentIndex = nextIdx,
+                selectedWordId = null,
+                answerChecked = false,
+                lastAnswerCorrect = false,
+                pronunciationEval = null,
+                quickHintText = null,
+                isLoadingHint = false
+            )
+            val nextEx = state.exercises[nextIdx]
+            if (nextEx.type == ExerciseType.LISTEN_AND_PICK) {
+                speakHebrew(nextEx.targetWord.hebrewWithNiqqud)
+            }
+        }
+    }
+
+    fun exitLesson() {
+        _lessonSession.value = null
+    }
+
+    // --- Daily Pronunciation Practice Studio ---
+
+    fun selectPracticeWord(word: HebrewWordEntity) {
+        _practiceState.update {
+            PracticePronunciationState(selectedWord = word)
+        }
+    }
+
+    fun startPracticeRecording() {
+        val started = recorder.startRecording()
+        if (started) {
+            _practiceState.update {
+                it.copy(
+                    isRecording = true,
+                    evaluation = null,
+                    errorMessage = null,
+                    recognizedTranscript = null
+                )
+            }
+        } else {
+            _practiceState.update {
+                it.copy(errorMessage = "Microphone unavailable. Check audio permission.")
+            }
+        }
+    }
+
+    fun stopAndEvaluatePractice(recognizedTranscript: String?) {
+        val word = _practiceState.value.selectedWord ?: allWords.value.firstOrNull() ?: return
+        val wavBytes = recorder.stopAndBuildWav()
+        _practiceState.update {
+            it.copy(
+                isRecording = false,
+                isEvaluating = true,
+                recognizedTranscript = recognizedTranscript,
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val eval = geminiService.evaluatePronunciation(
+                    wavBytes = wavBytes,
+                    targetHebrew = word.hebrewWithNiqqud,
+                    transliteration = word.transliteration,
+                    english = word.english,
+                    recognizedTranscript = recognizedTranscript
+                )
+                _practiceState.update {
+                    it.copy(isEvaluating = false, evaluation = eval)
+                }
+                val xpAwarded = if (eval.passed) 12 else 4
+                localRepo.recordLocalWordReview(word.wordId, eval.passed)
+                streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
+                syncRepo.recordWordReview(
+                    userId = currentUserId,
+                    wordId = word.wordId,
+                    hebrewText = word.hebrewPlain,
+                    isCorrect = eval.passed,
+                    pronunciationScore = eval.score,
+                    xpAwarded = xpAwarded
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Practice pronunciation failed", e)
+                _practiceState.update {
+                    it.copy(
+                        isEvaluating = false,
+                        errorMessage = e.localizedMessage ?: "Pronunciation verification failed."
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Vocabulary Bank Room Operations ---
+
+    fun setVocabSearchQuery(query: String) {
+        _vocabSearchQuery.value = query
+    }
+
+    fun updateVocabularyMastery(wordId: String, masteryLevel: Int) {
+        viewModelScope.launch {
+            localRepo.updateWordMasteryLevel(wordId, masteryLevel)
+            streakRepo.recordDailyStudyActivity(xpEarned = 5, minutesPracticed = 1)
+            refreshAchievements()
+            val word = allWords.value.firstOrNull { it.wordId == wordId }
+            if (word != null) {
+                syncRepo.recordWordReview(
+                    userId = currentUserId,
+                    wordId = wordId,
+                    hebrewText = word.hebrewPlain,
+                    isCorrect = masteryLevel >= 3,
+                    pronunciationScore = null,
+                    xpAwarded = 5
+                )
+            }
+            if (_statusBanner.value == null) {
+                _statusBanner.value = "Updated mastery to ${masteryLevel.coerceIn(0, 5)}/5 in local database."
+            }
+        }
+    }
+
+    fun addCustomVocabularyWord(
+        hebrew: String,
+        transliteration: String,
+        translation: String,
+        exampleHebrew: String,
+        exampleEnglish: String,
+        masteryLevel: Int
+    ) {
+        viewModelScope.launch {
+            val created = localRepo.addCustomVocabularyWord(
+                hebrewWithNiqqud = hebrew,
+                transliteration = transliteration,
+                englishTranslation = translation,
+                exampleHebrew = exampleHebrew,
+                exampleEnglish = exampleEnglish,
+                masteryLevel = masteryLevel
+            )
+            streakRepo.recordDailyStudyActivity(xpEarned = 10, minutesPracticed = 2)
+            refreshAchievements()
+            syncRepo.recordWordReview(
+                userId = currentUserId,
+                wordId = created.wordId,
+                hebrewText = created.hebrewPlain,
+                isCorrect = masteryLevel >= 1,
+                pronunciationScore = null,
+                xpAwarded = 10
+            )
+            if (_statusBanner.value == null) {
+                _statusBanner.value = "Added \"${created.hebrewWithNiqqud}\" (${created.english}) to your vocabulary!"
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        audioPlayer.release()
+    }
+}
