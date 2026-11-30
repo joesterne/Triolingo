@@ -17,8 +17,12 @@ import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -26,6 +30,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -126,6 +132,8 @@ fun AchievementBadgeCard(
     val isUnlocked = badge.unlocked
     val badgeIcon = when (badge.category) {
         AchievementCategory.STREAK -> Icons.Default.LocalFireDepartment
+        AchievementCategory.PRONUNCIATION -> Icons.Default.RecordVoiceOver
+        AchievementCategory.WORDS_LEARNED -> Icons.Default.School
         AchievementCategory.VOCAB_MASTERY -> Icons.Default.MenuBook
         else -> Icons.Default.Star
     }
@@ -262,4 +270,94 @@ fun AchievementBadgeCard(
             )
         }
     }
+}
+
+@Composable
+fun BadgeUnlockedCelebrationDialog(
+    badge: AchievementBadgeEntity,
+    onViewProfile: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val badgeIcon = when (badge.category) {
+        AchievementCategory.STREAK -> Icons.Default.LocalFireDepartment
+        AchievementCategory.PRONUNCIATION -> Icons.Default.RecordVoiceOver
+        AchievementCategory.WORDS_LEARNED -> Icons.Default.School
+        AchievementCategory.VOCAB_MASTERY -> Icons.Default.MenuBook
+        else -> Icons.Default.Star
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.size(64.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = badgeIcon,
+                        contentDescription = badge.title,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+            }
+        },
+        title = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "Digital Badge Unlocked!",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "${badge.title} • ${badge.hebrewTitle}",
+                    fontFamily = FrankRuhlLibreFontFamily,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center
+                )
+            }
+        },
+        text = {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = badge.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Text(
+                        text = "Milestone Reward: +${badge.xpBonus} XP",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onViewProfile,
+                modifier = Modifier.testTag("badge_dialog_view_profile_button")
+            ) {
+                Text("View in Profile")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Continue")
+            }
+        }
+    )
 }

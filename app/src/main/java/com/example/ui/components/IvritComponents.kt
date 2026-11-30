@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
@@ -95,7 +96,9 @@ fun GamifiedTopBar(
     onToggleTheme: () -> Unit,
     modifier: Modifier = Modifier,
     streakState: DailyStreakState = DailyStreakState(currentStreak = streak),
-    onStreakCheckInClick: () -> Unit = {}
+    onStreakCheckInClick: () -> Unit = {},
+    unlockedBadgesCount: Int = 0,
+    onOpenProfile: (() -> Unit)? = null
 ) {
     var showStreakDetails by remember { mutableStateOf(false) }
 
@@ -194,6 +197,37 @@ fun GamifiedTopBar(
                         contentDescription = if (isDarkTheme) "Switch to light mode" else "Switch to night study dark mode",
                         tint = MaterialTheme.colorScheme.onSurface
                     )
+                }
+                if (onOpenProfile != null) {
+                    Surface(
+                        onClick = onOpenProfile,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("top_bar_profile_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = "Open Learner Profile & Badges",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            if (unlockedBadgesCount > 0) {
+                                Text(
+                                    text = "$unlockedBadgesCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

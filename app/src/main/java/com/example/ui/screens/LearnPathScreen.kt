@@ -78,6 +78,7 @@ fun LearnPathScreen(
     onDailyGoalChange: (Int) -> Unit = {},
     reminderSummaryText: String? = null,
     onOpenGoalScreen: () -> Unit = {},
+    onOpenWeeklyProgress: () -> Unit = {},
     recentlyPracticedCount: Int = 0,
     onStartDailyChallenge: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -108,7 +109,8 @@ fun LearnPathScreen(
                     dailyGoalXp = dailyGoalXp,
                     goalRatio = goalRatio,
                     offlineCached = offlineCached,
-                    onOpenDailyPronunciation = onOpenDailyPronunciation
+                    onOpenDailyPronunciation = onOpenDailyPronunciation,
+                    onOpenWeeklyProgress = onOpenWeeklyProgress
                 )
             }
 
@@ -178,7 +180,8 @@ private fun HeroDailyQuestCard(
     dailyGoalXp: Int,
     goalRatio: Float,
     offlineCached: Boolean,
-    onOpenDailyPronunciation: () -> Unit
+    onOpenDailyPronunciation: () -> Unit,
+    onOpenWeeklyProgress: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(26.dp),
@@ -279,18 +282,37 @@ private fun HeroDailyQuestCard(
                     )
                 }
 
-                Surface(
-                    onClick = onOpenDailyPronunciation,
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    modifier = Modifier.testTag("daily_pronunciation_cta")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Daily Speak",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Surface(
+                        onClick = onOpenWeeklyProgress,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.testTag("learn_weekly_chart_cta")
+                    ) {
+                        Text(
+                            text = "Weekly Chart",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        onClick = onOpenDailyPronunciation,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.testTag("daily_pronunciation_cta")
+                    ) {
+                        Text(
+                            text = "Daily Speak",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
         }

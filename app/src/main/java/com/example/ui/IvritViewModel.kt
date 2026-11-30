@@ -11,6 +11,7 @@ import com.example.data.ai.GeminiTutorService
 import com.example.data.ai.HebrewAudioPlayer
 import com.example.data.ai.PronunciationEvaluation
 import com.example.data.local.AchievementBadgeEntity
+import com.example.data.local.DailyMinutesLogEntry
 import com.example.data.local.DailyStreakState
 import com.example.data.local.HebrewLessonEntity
 import com.example.data.local.HebrewUnitEntity
@@ -103,6 +104,16 @@ class IvritViewModel(
             )
         )
 
+    val weeklyMinutesLog: StateFlow<List<DailyMinutesLogEntry>> = streakRepo.weeklyMinutesLogFlow
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000L),
+            StreakDataStoreRepository.buildWeeklyMinutesLog(
+                todayKey = StreakDataStoreRepository.currentDayKey(),
+                minutesByDay = emptyMap()
+            )
+        )
+
     val profileState: StateFlow<UiState<UserStudyProfile?>> = syncRepo.observeProfile(currentUserId)
         .map<UserStudyProfile?, UiState<UserStudyProfile?>> { UiState.Success(it) }
         .catch { error -> emit(unwrapFirestoreError(error, "Failed to sync profile")) }
@@ -141,6 +152,9 @@ class IvritViewModel(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val _newlyUnlockedBadge = MutableStateFlow<AchievementBadgeEntity?>(null)
+    val newlyUnlockedBadge: StateFlow<AchievementBadgeEntity?> = _newlyUnlockedBadge.asStateFlow()
+
     private val _isOnline = MutableStateFlow(checkOnline())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
@@ -160,15 +174,21 @@ class IvritViewModel(
         viewModelScope.launch {
             profileState.collect { state ->
                 val prof = (state as? UiState.Success)?.data ?: return@collect
-                val activityDays = ((activityState.value as? UiState.Success)?.data ?: emptyList())
-                    .map { it.dayKey }
-                    .toSet()
+                val activityDocs = (activityState.value as? UiState.Success)?.data ?: emptyList()
+                val activityDays = activityDocs.map { it.dayKey }.toSet()
+                val cloudMinutesByDay = activityDocs.associate { doc ->
+                    val derivedMins = ((doc.xpEarned.toInt() + 4) / 5).coerceAtLeast(
+                        if (doc.xpEarned > 0L || doc.reviewsCompleted > 0L) 1 else 0
+                    )
+                    doc.dayKey to derivedMins
+                }
                 streakRepo.syncWithCloudProfile(
                     cloudCurrentStreak = prof.currentStreak.toInt(),
                     cloudLongestStreak = prof.longestStreak.toInt(),
                     cloudLastStudyDayKey = prof.lastStudyDayKey,
                     cloudTodayXp = prof.todayXp.toInt(),
-                    cloudActivityDayKeys = activityDays
+                    cloudActivityDayKeys = activityDays,
+                    cloudMinutesByDay = cloudMinutesByDay
                 )
                 refreshAchievements()
             }
@@ -188,16 +208,36 @@ class IvritViewModel(
             streakState.value.currentStreak,
             maxOf(streakState.value.longestStreak, cloudStreak)
         )
-        val cloudMasteryMap = ((wordProgressState.value as? UiState.Success)?.data ?: emptyList())
-            .associate { it.wordId to it.masteryLevel.toInt() }
+        val cloudWordDocs = (wordProgressState.value as? UiState.Success)?.data ?: emptyList()
+        val cloudMasteryMap = cloudWordDocs.associate { it.wordId to it.masteryLevel.toInt() }
+        val cloudLearnedWordIds = cloudWordDocs
+            .filter { it.reviewCount > 0L || it.masteryLevel > 0L }
+            .map { it.wordId }
+            .toSet()
+        val cloudPerfectPronunciations = cloudWordDocs.count { it.pronunciationBestScore >= 95L }
+        val totalPerfectPronunciations = maxOf(
+            streakState.value.perfectPronunciationCount,
+            cloudPerfectPronunciations
+        )
         val newlyUnlocked = localRepo.evaluateAndUnlockAchievements(
             consecutiveLearningDays = bestConsecutiveDays,
-            cloudMasteryByWordId = cloudMasteryMap
+            cloudMasteryByWordId = cloudMasteryMap,
+            perfectPronunciationCount = totalPerfectPronunciations,
+            cloudLearnedWordIds = cloudLearnedWordIds
         )
         if (newlyUnlocked.isNotEmpty()) {
+            val totalBonusXp = newlyUnlocked.sumOf { it.xpBonus }
+            if (totalBonusXp > 0) {
+                streakRepo.recordDailyStudyActivity(xpEarned = totalBonusXp, minutesPracticed = 0)
+            }
             val firstBadge = newlyUnlocked.first()
-            _statusBanner.value = "Achievement Unlocked: ${firstBadge.title} (${firstBadge.hebrewTitle})!"
+            _newlyUnlockedBadge.value = firstBadge
+            _statusBanner.value = "Badge Unlocked: ${firstBadge.title} (+${firstBadge.xpBonus} XP)!"
         }
+    }
+
+    fun dismissNewlyUnlockedBadge() {
+        _newlyUnlockedBadge.value = null
     }
 
     private fun unwrapFirestoreError(error: Throwable, fallback: String): UiState.Error {
@@ -456,6 +496,15 @@ class IvritViewModel(
         }
     }
 
+    fun logWeeklyStudyMinutes(minutes: Int) {
+        val safeMinutes = minutes.coerceIn(1, 240)
+        viewModelScope.launch {
+            val updated = streakRepo.logPracticeMinutesForDay(minutes = safeMinutes)
+            refreshAchievements()
+            _statusBanner.value = "Logged +$safeMinutes min of Hebrew practice! Today: ${updated.todayMinutesPracticed} min."
+        }
+    }
+
     fun loadQuickHintForCurrentExercise() {
         val state = _lessonSession.value ?: return
         val ex = state.currentExercise ?: return
@@ -516,6 +565,10 @@ class IvritViewModel(
                 val xpAwarded = if (passed) 10 else 3
                 localRepo.recordLocalWordReview(ex.targetWord.wordId, passed)
                 streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
+                if (eval.score >= 95) {
+                    streakRepo.recordPerfectPronunciation()
+                }
+                refreshAchievements()
                 syncRepo.recordWordReview(
                     userId = currentUserId,
                     wordId = ex.targetWord.wordId,
@@ -821,6 +874,9 @@ class IvritViewModel(
                 val xpAwarded = if (eval.passed) 12 else 4
                 localRepo.recordLocalWordReview(word.wordId, eval.passed)
                 streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
+                if (eval.score >= 95) {
+                    streakRepo.recordPerfectPronunciation()
+                }
                 refreshAchievements()
                 syncRepo.recordWordReview(
                     userId = currentUserId,

@@ -394,7 +394,7 @@ object CurriculumSeed {
         AchievementBadgeEntity(
             badgeId = "badge_streak_3",
             orderIndex = 2,
-            title = "Sabra Spark",
+            title = "3-Day Streak",
             hebrewTitle = "הַתְמָדָה שֶׁל 3 יָמִים",
             description = "Maintain a 3-day consecutive Hebrew learning streak",
             category = AchievementCategory.STREAK,
@@ -404,7 +404,7 @@ object CurriculumSeed {
         AchievementBadgeEntity(
             badgeId = "badge_streak_7",
             orderIndex = 3,
-            title = "Week of Light",
+            title = "7-Day Streak",
             hebrewTitle = "שָׁבוּעַ שֶׁל עִבְרִית",
             description = "Practice Hebrew for 7 consecutive learning days",
             category = AchievementCategory.STREAK,
@@ -414,7 +414,7 @@ object CurriculumSeed {
         AchievementBadgeEntity(
             badgeId = "badge_streak_14",
             orderIndex = 4,
-            title = "Jerusalem Torchbearer",
+            title = "14-Day Streak",
             hebrewTitle = "לַפִּיד יְרוּשָׁלַיִם",
             description = "Achieve 14 consecutive days of Hebrew study",
             category = AchievementCategory.STREAK,
@@ -422,8 +422,28 @@ object CurriculumSeed {
             xpBonus = 150
         ),
         AchievementBadgeEntity(
-            badgeId = "badge_vocab_1",
+            badgeId = "badge_perfect_pronunciation",
             orderIndex = 5,
+            title = "Perfect Pronunciation",
+            hebrewTitle = "הֲגִיָּה מֻשְׁלֶמֶת",
+            description = "Score 95% or higher accuracy on a Hebrew pronunciation check",
+            category = AchievementCategory.PRONUNCIATION,
+            targetValue = 1,
+            xpBonus = 75
+        ),
+        AchievementBadgeEntity(
+            badgeId = "badge_pronunciation_5",
+            orderIndex = 6,
+            title = "Native Cadence",
+            hebrewTitle = "מִבְטָא שֶׁל צַבָּר",
+            description = "Achieve 5 perfect Hebrew pronunciation scores (95%+ accuracy)",
+            category = AchievementCategory.PRONUNCIATION,
+            targetValue = 5,
+            xpBonus = 150
+        ),
+        AchievementBadgeEntity(
+            badgeId = "badge_vocab_1",
+            orderIndex = 7,
             title = "First Word Mastered",
             hebrewTitle = "מִלָּה רִאשׁוֹנָה",
             description = "Reach mastery level 4+ on 1 Hebrew vocabulary word",
@@ -432,8 +452,18 @@ object CurriculumSeed {
             xpBonus = 25
         ),
         AchievementBadgeEntity(
+            badgeId = "badge_words_10",
+            orderIndex = 8,
+            title = "10 Words Learned",
+            hebrewTitle = "עֶשֶׂר מִלִּים",
+            description = "Practice and learn 10 unique Hebrew vocabulary words",
+            category = AchievementCategory.WORDS_LEARNED,
+            targetValue = 10,
+            xpBonus = 45
+        ),
+        AchievementBadgeEntity(
             badgeId = "badge_vocab_5",
-            orderIndex = 6,
+            orderIndex = 9,
             title = "Café Conversationalist",
             hebrewTitle = "שִׂיחַת בֵּית קָפֶה",
             description = "Master 5 Hebrew vocabulary words (level 4 or 5)",
@@ -443,7 +473,7 @@ object CurriculumSeed {
         ),
         AchievementBadgeEntity(
             badgeId = "badge_vocab_15",
-            orderIndex = 7,
+            orderIndex = 10,
             title = "Lexicon Builder",
             hebrewTitle = "בּוֹנֶה אוֹצַר מִלִּים",
             description = "Master 15 Hebrew vocabulary words (level 4 or 5)",
@@ -452,8 +482,18 @@ object CurriculumSeed {
             xpBonus = 100
         ),
         AchievementBadgeEntity(
+            badgeId = "badge_words_100",
+            orderIndex = 11,
+            title = "100 Words Learned",
+            hebrewTitle = "מֵאָה מִלִּים",
+            description = "Learn 100 Hebrew words across lessons, challenges & custom cards",
+            category = AchievementCategory.WORDS_LEARNED,
+            targetValue = 100,
+            xpBonus = 250
+        ),
+        AchievementBadgeEntity(
             badgeId = "badge_stars_20",
-            orderIndex = 8,
+            orderIndex = 12,
             title = "Rising Hebrew Scholar",
             hebrewTitle = "תַּלְמִיד חָכָם",
             description = "Accumulate 20 total mastery stars across your vocabulary",

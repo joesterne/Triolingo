@@ -182,7 +182,7 @@ class ExampleRobolectricTest {
       assertTrue(newlyUnlocked.any { it.badgeId == "badge_vocab_1" && it.unlocked })
 
       val allBadges = repo.achievements.first()
-      assertEquals(8, allBadges.size)
+      assertEquals(12, allBadges.size)
       assertTrue(allBadges.first { it.badgeId == "badge_vocab_1" }.unlocked)
 
       // Verify real-time filtering by Hebrew term and English translation
@@ -255,6 +255,90 @@ class ExampleRobolectricTest {
     val result = LinkedHashMap<T, V>(size)
     forEachIndexed { index, element -> result[element] = valueTransform(index, element) }
     return result
+  }
+
+  @Test
+  fun `streak DataStore persists daily minutes logs and builds 7-day weekly chart series`() = runTest {
+    var simulatedToday = "2026-11-28"
+    var simulatedYesterday = "2026-11-27"
+    val testDataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { tempFolder.newFile("test_weekly_minutes.preferences_pb") }
+    )
+    val repo = StreakDataStoreRepository(
+      dataStore = testDataStore,
+      todayKeyProvider = { simulatedToday },
+      yesterdayKeyProvider = { simulatedYesterday }
+    )
+
+    // Day 1: 12 minutes
+    repo.recordDailyStudyActivity(xpEarned = 30, minutesPracticed = 12)
+    // Day 2: 2 sessions accumulating 8 + 7 = 15 minutes
+    simulatedYesterday = "2026-11-28"
+    simulatedToday = "2026-11-29"
+    repo.recordDailyStudyActivity(xpEarned = 20, minutesPracticed = 8)
+    repo.logPracticeMinutesForDay(minutes = 7)
+    // Day 3 (Today): 20 minutes
+    simulatedYesterday = "2026-11-29"
+    simulatedToday = "2026-11-30"
+    repo.logPracticeMinutesForDay(minutes = 20)
+
+    val weeklyLogs = repo.weeklyMinutesLogFlow.first()
+    assertEquals(7, weeklyLogs.size)
+    assertEquals("2026-11-24", weeklyLogs.first().dayKey)
+    assertEquals("2026-11-30", weeklyLogs.last().dayKey)
+    assertTrue(weeklyLogs.last().isToday)
+
+    val byDay = weeklyLogs.associate { it.dayKey to it.minutes }
+    assertEquals(0, byDay["2026-11-24"])
+    assertEquals(12, byDay["2026-11-28"])
+    assertEquals(15, byDay["2026-11-29"])
+    assertEquals(20, byDay["2026-11-30"])
+    assertEquals(47, weeklyLogs.sumOf { it.minutes })
+  }
+
+  @Test
+  fun `digital badge system rewards 7-day streak 100 words learned and perfect pronunciation`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    val testDataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { tempFolder.newFile("test_perfect_pronunciation.preferences_pb") }
+    )
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      val streakRepo = StreakDataStoreRepository(testDataStore)
+      repo.ensureSeeded()
+
+      val perfectCount = streakRepo.recordPerfectPronunciation()
+      assertEquals(1, perfectCount)
+      assertEquals(1, streakRepo.streakStateFlow.first().perfectPronunciationCount)
+
+      val simulatedCloudLearned = (1..100).map { "learned_word_$it" }.toSet()
+      val newlyUnlocked = repo.evaluateAndUnlockAchievements(
+        consecutiveLearningDays = 7,
+        perfectPronunciationCount = perfectCount,
+        cloudLearnedWordIds = simulatedCloudLearned
+      )
+
+      val unlockedIds = newlyUnlocked.map { it.badgeId }.toSet()
+      assertTrue("7-Day Streak badge should unlock", "badge_streak_7" in unlockedIds)
+      assertTrue("100 Words Learned badge should unlock", "badge_words_100" in unlockedIds)
+      assertTrue("Perfect Pronunciation badge should unlock", "badge_perfect_pronunciation" in unlockedIds)
+
+      val persistedBadges = repo.achievements.first().associateBy { it.badgeId }
+      assertEquals("7-Day Streak", persistedBadges["badge_streak_7"]?.title)
+      assertEquals("100 Words Learned", persistedBadges["badge_words_100"]?.title)
+      assertEquals("Perfect Pronunciation", persistedBadges["badge_perfect_pronunciation"]?.title)
+      assertTrue(persistedBadges["badge_streak_7"]?.unlocked == true)
+      assertTrue(persistedBadges["badge_words_100"]?.unlocked == true)
+      assertTrue(persistedBadges["badge_perfect_pronunciation"]?.unlocked == true)
+      assertFalse(persistedBadges["badge_streak_14"]?.unlocked == true)
+    } finally {
+      db.close()
+    }
   }
 }
 

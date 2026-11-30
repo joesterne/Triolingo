@@ -58,6 +58,8 @@ data class HebrewWordEntity(
 object AchievementCategory {
     const val STREAK = "STREAK"
     const val VOCAB_MASTERY = "VOCAB_MASTERY"
+    const val WORDS_LEARNED = "WORDS_LEARNED"
+    const val PRONUNCIATION = "PRONUNCIATION"
     const val MASTERY_STARS = "MASTERY_STARS"
 }
 

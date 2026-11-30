@@ -149,32 +149,52 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
 
     suspend fun evaluateAndUnlockAchievements(
         consecutiveLearningDays: Int,
-        cloudMasteryByWordId: Map<String, Int> = emptyMap()
+        cloudMasteryByWordId: Map<String, Int> = emptyMap(),
+        perfectPronunciationCount: Int = 0,
+        cloudLearnedWordIds: Set<String> = emptySet(),
+        extraWordsLearnedCount: Int = 0
     ): List<AchievementBadgeEntity> {
         dao.insertAchievementsIgnore(CurriculumSeed.achievements)
         val existingBadges = dao.getAllAchievements()
         if (existingBadges.isEmpty()) return emptyList()
 
+        val seedById = CurriculumSeed.achievements.associateBy { it.badgeId }
         val words = dao.getAllWordsSnapshot()
         val effectiveMasteryLevels = words.map { word ->
             maxOf(word.masteryLevel, cloudMasteryByWordId[word.wordId] ?: 0).coerceIn(0, 5)
         }
         val masteredWordsCount = effectiveMasteryLevels.count { it >= 4 }
+        val localLearnedIds = words
+            .filter { it.masteryLevel >= 1 || it.reviewCount >= 1 }
+            .map { it.wordId }
+            .toSet()
+        val totalWordsLearned = (localLearnedIds + cloudLearnedWordIds).size + extraWordsLearnedCount.coerceAtLeast(0)
         val totalMasteryStars = effectiveMasteryLevels.sum()
         val safeStreakDays = consecutiveLearningDays.coerceAtLeast(0)
+        val safePerfectPronunciations = perfectPronunciationCount.coerceAtLeast(0)
 
         val newlyUnlocked = mutableListOf<AchievementBadgeEntity>()
         val nowMs = System.currentTimeMillis()
 
         val updatedBadges = existingBadges.map { badge ->
+            val seedMeta = seedById[badge.badgeId]
             val metricValue = when (badge.category) {
                 AchievementCategory.STREAK -> maxOf(badge.currentValue, safeStreakDays)
                 AchievementCategory.VOCAB_MASTERY -> maxOf(badge.currentValue, masteredWordsCount)
+                AchievementCategory.WORDS_LEARNED -> maxOf(badge.currentValue, totalWordsLearned)
+                AchievementCategory.PRONUNCIATION -> maxOf(badge.currentValue, safePerfectPronunciations)
                 AchievementCategory.MASTERY_STARS -> maxOf(badge.currentValue, totalMasteryStars)
                 else -> badge.currentValue
             }
-            val shouldUnlock = badge.unlocked || metricValue >= badge.targetValue
+            val targetVal = seedMeta?.targetValue ?: badge.targetValue
+            val shouldUnlock = badge.unlocked || metricValue >= targetVal
             val updated = badge.copy(
+                orderIndex = seedMeta?.orderIndex ?: badge.orderIndex,
+                title = seedMeta?.title ?: badge.title,
+                hebrewTitle = seedMeta?.hebrewTitle ?: badge.hebrewTitle,
+                description = seedMeta?.description ?: badge.description,
+                targetValue = targetVal,
+                xpBonus = seedMeta?.xpBonus ?: badge.xpBonus,
                 currentValue = metricValue,
                 unlocked = shouldUnlock,
                 unlockedAtEpochMs = if (shouldUnlock) (badge.unlockedAtEpochMs ?: nowMs) else null

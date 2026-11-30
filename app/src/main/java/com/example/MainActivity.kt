@@ -69,6 +69,7 @@ import com.example.data.remote.FirestoreSyncRepository
 import com.example.notifications.DailyGoalReminderScheduler
 import com.example.ui.AiStudioViewModel
 import com.example.ui.IvritViewModel
+import com.example.ui.components.BadgeUnlockedCelebrationDialog
 import com.example.ui.components.GamifiedTopBar
 import com.example.ui.screens.DailyChallengeScreen
 import com.example.ui.screens.DailyGoalScreen
@@ -77,7 +78,9 @@ import com.example.ui.screens.LessonSessionOverlay
 import com.example.ui.screens.PracticeSpeakScreen
 import com.example.ui.screens.ProgressDashboardScreen
 import com.example.ui.screens.TutorChatScreen
+import com.example.ui.screens.UserProfileScreen
 import com.example.ui.screens.VocabularyScreen
+import com.example.ui.screens.WeeklyProgressScreen
 import com.example.ui.state.UiState
 import com.example.ui.theme.IvritQuestTheme
 import com.example.ui.theme.ThemeMode
@@ -206,6 +209,7 @@ private fun AuthenticatedIvritApp(
     val vocabSearchQuery by ivritViewModel.vocabSearchQuery.collectAsStateWithLifecycle()
     val achievements by ivritViewModel.achievements.collectAsStateWithLifecycle()
     val streakState by ivritViewModel.streakState.collectAsStateWithLifecycle()
+    val weeklyMinutesLog by ivritViewModel.weeklyMinutesLog.collectAsStateWithLifecycle()
     val profileState by ivritViewModel.profileState.collectAsStateWithLifecycle()
     val wordProgressState by ivritViewModel.wordProgressState.collectAsStateWithLifecycle()
     val lessonProgressState by ivritViewModel.lessonProgressState.collectAsStateWithLifecycle()
@@ -216,12 +220,15 @@ private fun AuthenticatedIvritApp(
     val isAudioPlaying by ivritViewModel.isAudioPlaying.collectAsStateWithLifecycle()
     val isOnline by ivritViewModel.isOnline.collectAsStateWithLifecycle()
     val statusBanner by ivritViewModel.statusBanner.collectAsStateWithLifecycle()
+    val newlyUnlockedBadge by ivritViewModel.newlyUnlockedBadge.collectAsStateWithLifecycle()
 
     val chatState by aiViewModel.chatState.collectAsStateWithLifecycle()
     val liveVoiceState by aiViewModel.liveState.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableStateOf(MainTab.LEARN) }
     var showDailyGoalScreen by remember { mutableStateOf(false) }
+    var showWeeklyProgressScreen by remember { mutableStateOf(false) }
+    var showProfileScreen by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -247,6 +254,24 @@ private fun AuthenticatedIvritApp(
                 !doc?.lastReviewedDayKey.isNullOrBlank()
         }
     }
+    val wordsLearnedCount = remember(allWords, wordProgressMap) {
+        val localLearnedIds = allWords
+            .filter { it.masteryLevel >= 1 || it.reviewCount >= 1 }
+            .map { it.wordId }
+            .toSet()
+        val cloudLearnedIds = wordProgressMap.values
+            .filter { it.masteryLevel >= 1L || it.reviewCount >= 1L }
+            .map { it.wordId }
+            .toSet()
+        (localLearnedIds + cloudLearnedIds).size
+    }
+    val perfectPronunciationsCount = remember(streakState, wordProgressList) {
+        maxOf(
+            streakState.perfectPronunciationCount,
+            wordProgressList.count { it.pronunciationBestScore >= 95L }
+        )
+    }
+    val unlockedBadgesCount = remember(achievements) { achievements.count { it.unlocked } }
 
     val isDarkActive = isAppInDarkTheme(preferences.themeMode)
 
@@ -268,7 +293,9 @@ private fun AuthenticatedIvritApp(
                         onToggleNiqqud = ivritViewModel::toggleNiqqud,
                         onToggleTheme = { ivritViewModel.toggleDarkMode(isDarkActive) },
                         streakState = streakState,
-                        onStreakCheckInClick = ivritViewModel::recordQuickStreakCheckIn
+                        onStreakCheckInClick = ivritViewModel::recordQuickStreakCheckIn,
+                        unlockedBadgesCount = unlockedBadgesCount,
+                        onOpenProfile = { showProfileScreen = true }
                     )
                 },
                 bottomBar = {
@@ -369,6 +396,7 @@ private fun AuthenticatedIvritApp(
                                 onDailyGoalChange = ivritViewModel::setDailyGoalXp,
                                 reminderSummaryText = reminderSummary,
                                 onOpenGoalScreen = { showDailyGoalScreen = true },
+                                onOpenWeeklyProgress = { showWeeklyProgressScreen = true },
                                 recentlyPracticedCount = recentlyPracticedCount,
                                 onStartDailyChallenge = ivritViewModel::startDailyChallenge
                             )
@@ -432,6 +460,8 @@ private fun AuthenticatedIvritApp(
                                 onDailyGoalMinutesChange = ivritViewModel::setDailyGoalMinutes,
                                 onDailyGoalChange = ivritViewModel::setDailyGoalXp,
                                 onOpenGoalScreen = { showDailyGoalScreen = true },
+                                onOpenWeeklyProgress = { showWeeklyProgressScreen = true },
+                                onOpenProfile = { showProfileScreen = true },
                                 onToggleOfflinePack = ivritViewModel::toggleOfflinePack,
                                 onSignOut = {
                                     aiViewModel.endLiveConversation()
@@ -442,6 +472,42 @@ private fun AuthenticatedIvritApp(
                     }
                 }
             }
+        }
+
+        if (showProfileScreen && !showWeeklyProgressScreen && !showDailyGoalScreen && lessonSession == null && dailyChallengeState == null) {
+            UserProfileScreen(
+                displayName = userDisplayName.ifBlank { profile?.displayName ?: "Hebrew Learner" },
+                userEmail = userEmail,
+                profile = profile,
+                streakState = streakState,
+                achievements = achievements,
+                wordsLearnedCount = wordsLearnedCount,
+                perfectPronunciationsCount = perfectPronunciationsCount,
+                weeklyLogs = weeklyMinutesLog,
+                onOpenPronunciationStudio = {
+                    showProfileScreen = false
+                    selectedTab = MainTab.PRACTICE
+                },
+                onOpenWeeklyChart = { showWeeklyProgressScreen = true },
+                onOpenGoalSettings = { showDailyGoalScreen = true },
+                onSignOut = {
+                    showProfileScreen = false
+                    aiViewModel.endLiveConversation()
+                    signOut(credentialManager = credentialManager, scope = scope)
+                },
+                onBack = { showProfileScreen = false }
+            )
+        }
+
+        if (showWeeklyProgressScreen && !showDailyGoalScreen && lessonSession == null && dailyChallengeState == null) {
+            WeeklyProgressScreen(
+                weeklyLogs = weeklyMinutesLog,
+                dailyGoalMinutes = preferences.dailyGoalMinutes,
+                streakState = streakState,
+                onLogStudyMinutes = ivritViewModel::logWeeklyStudyMinutes,
+                onOpenGoalSettings = { showDailyGoalScreen = true },
+                onBack = { showWeeklyProgressScreen = false }
+            )
         }
 
         if (showDailyGoalScreen && lessonSession == null && dailyChallengeState == null) {
@@ -488,6 +554,20 @@ private fun AuthenticatedIvritApp(
                 onStopSpeech = ivritViewModel::stopAndEvaluateLessonSpeech,
                 onContinue = ivritViewModel::advanceLessonExercise,
                 onExit = ivritViewModel::exitLesson
+            )
+        }
+
+        val unlockedBadge = newlyUnlockedBadge
+        if (unlockedBadge != null) {
+            BadgeUnlockedCelebrationDialog(
+                badge = unlockedBadge,
+                onViewProfile = {
+                    ivritViewModel.dismissNewlyUnlockedBadge()
+                    showWeeklyProgressScreen = false
+                    showDailyGoalScreen = false
+                    showProfileScreen = true
+                },
+                onDismiss = ivritViewModel::dismissNewlyUnlockedBadge
             )
         }
     }
