@@ -24,6 +24,10 @@ import com.example.data.remote.LessonProgressDoc
 import com.example.data.remote.StudyActivityDoc
 import com.example.data.remote.UserStudyProfile
 import com.example.data.remote.WordProgressDoc
+import com.example.notifications.DailyGoalReminderScheduler
+import com.example.ui.state.DailyChallengeAnswerRecord
+import com.example.ui.state.DailyChallengeGenerator
+import com.example.ui.state.DailyChallengeState
 import com.example.ui.state.ExerciseType
 import com.example.ui.state.LessonExercise
 import com.example.ui.state.LessonSessionState
@@ -40,6 +44,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -123,6 +128,9 @@ class IvritViewModel(
 
     private val _lessonSession = MutableStateFlow<LessonSessionState?>(null)
     val lessonSession: StateFlow<LessonSessionState?> = _lessonSession.asStateFlow()
+
+    private val _dailyChallengeState = MutableStateFlow<DailyChallengeState?>(null)
+    val dailyChallengeState: StateFlow<DailyChallengeState?> = _dailyChallengeState.asStateFlow()
 
     private val _practiceState = MutableStateFlow(PracticePronunciationState())
     val practiceState: StateFlow<PracticePronunciationState> = _practiceState.asStateFlow()
@@ -248,7 +256,51 @@ class IvritViewModel(
             val derivedXp = (safeMinutes * 5).coerceIn(10, 500)
             prefsRepo.setDailyGoalMinutes(safeMinutes)
             syncRepo.updatePreferences(currentUserId, preferences.value.themeMode.name, derivedXp)
+            val currentPrefs = preferences.value
+            if (currentPrefs.reminderEnabled) {
+                DailyGoalReminderScheduler.scheduleDailyReminder(
+                    context = appContext,
+                    hour = currentPrefs.reminderHour,
+                    minute = currentPrefs.reminderMinute,
+                    dailyGoalMinutes = safeMinutes
+                )
+            }
             _statusBanner.value = "Daily Hebrew goal saved: $safeMinutes min/day ($derivedXp XP)."
+        }
+    }
+
+    fun updateDailyReminderSchedule(enabled: Boolean, hour: Int, minute: Int) {
+        viewModelScope.launch {
+            val safeHour = hour.coerceIn(0, 23)
+            val safeMinute = minute.coerceIn(0, 59)
+            prefsRepo.setReminderSettings(enabled, safeHour, safeMinute)
+            if (enabled) {
+                DailyGoalReminderScheduler.scheduleDailyReminder(
+                    context = appContext,
+                    hour = safeHour,
+                    minute = safeMinute,
+                    dailyGoalMinutes = preferences.value.dailyGoalMinutes
+                )
+                val formatted = DailyGoalReminderScheduler.formatTime12Hour(safeHour, safeMinute)
+                _statusBanner.value = "Daily Hebrew reminder scheduled for $formatted."
+            } else {
+                DailyGoalReminderScheduler.cancelDailyReminder(appContext)
+                _statusBanner.value = "Daily Hebrew practice reminders turned off."
+            }
+        }
+    }
+
+    fun sendTestDailyReminder() {
+        val posted = DailyGoalReminderScheduler.showReminderNotification(
+            context = appContext,
+            dailyGoalMinutes = preferences.value.dailyGoalMinutes,
+            currentStreak = streakState.value.currentStreak,
+            isTestPreview = true
+        )
+        _statusBanner.value = if (posted) {
+            "Sent test Hebrew practice reminder notification!"
+        } else {
+            "Enable notification permission to preview reminder alerts."
         }
     }
 
@@ -536,6 +588,95 @@ class IvritViewModel(
 
     fun exitLesson() {
         _lessonSession.value = null
+    }
+
+    // --- Daily 5-Word Vocabulary Challenge ---
+
+    fun startDailyChallenge() {
+        viewModelScope.launch {
+            localRepo.ensureSeeded()
+            val words = allWords.value.ifEmpty { localRepo.allWords.first() }
+            if (words.isEmpty()) {
+                _statusBanner.value = "Vocabulary is still loading. Try again in a moment."
+                return@launch
+            }
+            val progressMap = ((wordProgressState.value as? UiState.Success)?.data ?: emptyList())
+                .associateBy { it.wordId }
+            val challenge = DailyChallengeGenerator.buildFiveQuestionChallenge(
+                allWords = words,
+                wordProgressMap = progressMap,
+                questionCount = 5
+            )
+            _dailyChallengeState.value = challenge
+        }
+    }
+
+    fun submitDailyChallengeAnswer(selectedWordId: String) {
+        val state = _dailyChallengeState.value ?: return
+        if (state.isCompleted || state.isAnswered) return
+        val question = state.currentQuestion ?: return
+
+        val isCorrect = selectedWordId == question.targetWord.wordId
+        val nextCombo = if (isCorrect) state.currentCombo + 1 else 0
+        val nextBestCombo = maxOf(state.bestCombo, nextCombo)
+        val xpAwarded = when {
+            isCorrect && nextCombo >= 2 -> 12
+            isCorrect -> 10
+            else -> 2
+        }
+        val record = DailyChallengeAnswerRecord(
+            questionNumber = question.questionNumber,
+            targetWord = question.targetWord,
+            selectedWordId = selectedWordId,
+            isCorrect = isCorrect
+        )
+
+        _dailyChallengeState.value = state.copy(
+            selectedOptionWordId = selectedWordId,
+            isAnswered = true,
+            lastAnswerCorrect = isCorrect,
+            correctCount = if (isCorrect) state.correctCount + 1 else state.correctCount,
+            currentCombo = nextCombo,
+            bestCombo = nextBestCombo,
+            xpEarned = state.xpEarned + xpAwarded,
+            answerHistory = state.answerHistory + record
+        )
+
+        viewModelScope.launch {
+            localRepo.recordLocalWordReview(question.targetWord.wordId, isCorrect)
+            streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
+            refreshAchievements()
+            syncRepo.recordWordReview(
+                userId = currentUserId,
+                wordId = question.targetWord.wordId,
+                hebrewText = question.targetWord.hebrewPlain,
+                isCorrect = isCorrect,
+                pronunciationScore = null,
+                xpAwarded = xpAwarded
+            )
+        }
+    }
+
+    fun advanceDailyChallenge() {
+        val state = _dailyChallengeState.value ?: return
+        if (!state.isAnswered || state.isCompleted) return
+        val nextIndex = state.currentIndex + 1
+        if (nextIndex >= state.questions.size) {
+            _dailyChallengeState.value = state.copy(isCompleted = true)
+            _statusBanner.value =
+                "Daily 5-Word Challenge complete! Score: ${state.correctCount}/${state.totalQuestions} (+${state.xpEarned} XP)"
+        } else {
+            _dailyChallengeState.value = state.copy(
+                currentIndex = nextIndex,
+                selectedOptionWordId = null,
+                isAnswered = false,
+                lastAnswerCorrect = false
+            )
+        }
+    }
+
+    fun closeDailyChallenge() {
+        _dailyChallengeState.value = null
     }
 
     // --- Daily Pronunciation Practice Studio ---

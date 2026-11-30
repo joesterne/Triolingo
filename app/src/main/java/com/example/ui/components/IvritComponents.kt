@@ -9,6 +9,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,17 +93,36 @@ fun GamifiedTopBar(
     isDarkTheme: Boolean,
     onToggleNiqqud: () -> Unit,
     onToggleTheme: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    streakState: DailyStreakState = DailyStreakState(currentStreak = streak),
+    onStreakCheckInClick: () -> Unit = {}
 ) {
+    var showStreakDetails by remember { mutableStateOf(false) }
+
+    if (showStreakDetails) {
+        DailyStreakDetailDialog(
+            effectiveStreak = streak,
+            streakState = streakState,
+            onDismiss = { showStreakDetails = false },
+            onCheckInToday = {
+                onStreakCheckInClick()
+                showStreakDetails = false
+            }
+        )
+    }
+
     Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        modifier = modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .testTag("gamified_top_app_bar"),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
         tonalElevation = 2.dp
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -109,12 +130,11 @@ fun GamifiedTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                StatPill(
-                    icon = Icons.Default.LocalFireDepartment,
-                    value = "$streak",
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                    contentDescription = "Current streak $streak days"
+                TopBarStreakCounterIcon(
+                    streak = streak,
+                    studiedToday = streakState.studiedToday,
+                    streakAtRisk = streakState.streakAtRisk,
+                    onClick = { showStreakDetails = true }
                 )
                 StatPill(
                     icon = Icons.Default.Diamond,
@@ -178,6 +198,289 @@ fun GamifiedTopBar(
             }
         }
     }
+}
+
+@Composable
+fun TopBarStreakCounterIcon(
+    streak: Int,
+    studiedToday: Boolean,
+    streakAtRisk: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val containerColor = when {
+        studiedToday -> MaterialTheme.colorScheme.tertiaryContainer
+        streakAtRisk -> MaterialTheme.colorScheme.errorContainer
+        streak > 0 -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val iconTint = when {
+        studiedToday -> MaterialTheme.colorScheme.tertiary
+        streakAtRisk -> MaterialTheme.colorScheme.error
+        streak > 0 -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val textColor = when {
+        studiedToday -> MaterialTheme.colorScheme.onTertiaryContainer
+        streakAtRisk -> MaterialTheme.colorScheme.onErrorContainer
+        streak > 0 -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val borderColor = when {
+        studiedToday -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+        streakAtRisk -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .testTag("top_bar_streak_counter")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(contentAlignment = Alignment.TopEnd) {
+                Icon(
+                    imageVector = Icons.Default.LocalFireDepartment,
+                    contentDescription = when {
+                        studiedToday -> "Daily learning streak active: $streak days"
+                        streakAtRisk -> "Daily learning streak at risk: $streak days"
+                        else -> "Daily learning streak: $streak days"
+                    },
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+                if (streakAtRisk) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.error)
+                    )
+                }
+            }
+            AnimatedContent(
+                targetState = streak,
+                label = "top_bar_streak_count_anim"
+            ) { targetStreak ->
+                Text(
+                    text = "$targetStreak",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = textColor,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.testTag("top_bar_streak_count_text")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyStreakDetailDialog(
+    effectiveStreak: Int,
+    streakState: DailyStreakState,
+    onDismiss: () -> Unit,
+    onCheckInToday: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.LocalFireDepartment,
+                            contentDescription = "Daily learning streak",
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        text = "$effectiveStreak-Day Hebrew Streak",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (streakState.studiedToday) {
+                            "Completed today • Saved in DataStore"
+                        } else if (streakState.streakAtRisk) {
+                            "Practice today to keep your streak alive!"
+                        } else {
+                            "Check in or finish a lesson to start today's streak"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.testTag("top_bar_streak_detail_dialog")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "${maxOf(streakState.longestStreak, effectiveStreak)}d",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Best Streak",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "${streakState.totalStudyDays}d",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "Total Days",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "${streakState.todayXpEarned} XP",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = "Today",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                }
+
+                if (streakState.recentWeekDays.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        streakState.recentWeekDays.forEach { day ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = day.dayLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (day.isToday) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (day.isToday) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = when {
+                                        day.isCompleted -> MaterialTheme.colorScheme.tertiary
+                                        day.isToday -> MaterialTheme.colorScheme.primaryContainer
+                                        else -> MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (day.isCompleted) {
+                                                Icons.Default.CheckCircle
+                                            } else {
+                                                Icons.Default.LocalFireDepartment
+                                            },
+                                            contentDescription = "${day.dayLabel} streak status",
+                                            tint = if (day.isCompleted) {
+                                                MaterialTheme.colorScheme.onTertiary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                            },
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!streakState.studiedToday) {
+                Button(
+                    onClick = onCheckInToday,
+                    modifier = Modifier.testTag("dialog_streak_checkin_button")
+                ) {
+                    Text("Check In Today")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Awesome!")
+                }
+            }
+        },
+        dismissButton = {
+            if (!streakState.studiedToday) {
+                TextButton(onClick = onDismiss) {
+                    Text("Close")
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -652,6 +955,8 @@ fun DailyGoalSummaryCard(
     totalLessonsCount: Int,
     onDailyGoalMinutesChange: (Int) -> Unit = {},
     onDailyGoalChange: (Int) -> Unit = {},
+    reminderSummaryText: String? = null,
+    onOpenGoalScreen: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val safeTargetMinutes = dailyGoalMinutes.coerceAtLeast(5)
@@ -851,7 +1156,13 @@ fun DailyGoalSummaryCard(
                 }
 
                 Surface(
-                    onClick = { showGoalDialog = true },
+                    onClick = {
+                        if (onOpenGoalScreen != null) {
+                            onOpenGoalScreen()
+                        } else {
+                            showGoalDialog = true
+                        }
+                    },
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier
@@ -865,18 +1176,27 @@ fun DailyGoalSummaryCard(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Tune,
-                            contentDescription = "Customize daily Hebrew goal minutes",
+                            contentDescription = "Open daily Hebrew goal and reminder screen",
                             tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Set Goal",
+                            text = if (onOpenGoalScreen != null) "Goal & Alert" else "Set Goal",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                     }
                 }
+            }
+
+            if (!reminderSummaryText.isNullOrBlank()) {
+                Text(
+                    text = reminderSummaryText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("main_goal_reminder_status")
+                )
             }
         }
     }

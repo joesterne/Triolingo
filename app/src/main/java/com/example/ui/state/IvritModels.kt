@@ -101,3 +101,46 @@ data class TutorChatState(
     val isStreaming: Boolean = false,
     val errorMessage: String? = null
 )
+
+enum class DailyChallengePromptMode(val instruction: String) {
+    HEBREW_TO_ENGLISH("Choose the English translation"),
+    ENGLISH_TO_HEBREW("Choose the matching Hebrew word"),
+    EXAMPLE_CONTEXT("Choose the meaning of this word in context")
+}
+
+data class DailyChallengeQuestion(
+    val id: String,
+    val questionNumber: Int,
+    val mode: DailyChallengePromptMode,
+    val targetWord: HebrewWordEntity,
+    val options: List<HebrewWordEntity>,
+    val wasRecentlyPracticed: Boolean
+)
+
+data class DailyChallengeAnswerRecord(
+    val questionNumber: Int,
+    val targetWord: HebrewWordEntity,
+    val selectedWordId: String,
+    val isCorrect: Boolean
+)
+
+data class DailyChallengeState(
+    val questions: List<DailyChallengeQuestion> = emptyList(),
+    val currentIndex: Int = 0,
+    val selectedOptionWordId: String? = null,
+    val isAnswered: Boolean = false,
+    val lastAnswerCorrect: Boolean = false,
+    val correctCount: Int = 0,
+    val currentCombo: Int = 0,
+    val bestCombo: Int = 0,
+    val xpEarned: Int = 0,
+    val answerHistory: List<DailyChallengeAnswerRecord> = emptyList(),
+    val isCompleted: Boolean = false,
+    val usedRecentlyPracticedCount: Int = 0
+) {
+    val currentQuestion: DailyChallengeQuestion?
+        get() = questions.getOrNull(currentIndex)
+
+    val totalQuestions: Int
+        get() = questions.size
+}

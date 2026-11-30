@@ -88,6 +88,7 @@ fun ProgressDashboardScreen(
     onToggleDynamicColor: () -> Unit = {},
     onDailyGoalMinutesChange: (Int) -> Unit = {},
     onDailyGoalChange: (Int) -> Unit,
+    onOpenGoalScreen: (() -> Unit)? = null,
     onToggleOfflinePack: () -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
@@ -402,10 +403,16 @@ fun ProgressDashboardScreen(
                                     )
                                 }
                                 TextButton(
-                                    onClick = { showGoalMinutesDialog = true },
+                                    onClick = {
+                                        if (onOpenGoalScreen != null) {
+                                            onOpenGoalScreen()
+                                        } else {
+                                            showGoalMinutesDialog = true
+                                        }
+                                    },
                                     modifier = Modifier.testTag("dashboard_customize_goal_button")
                                 ) {
-                                    Text("Customize")
+                                    Text("Goal & Reminders")
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

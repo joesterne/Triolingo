@@ -8,9 +8,13 @@ import com.example.data.local.IvritDatabase
 import com.example.data.local.LocalCurriculumRepository
 import com.example.data.local.StreakDataStoreRepository
 import com.example.data.local.ThemePreferencesRepository
+import com.example.data.remote.WordProgressDoc
+import com.example.notifications.DailyGoalReminderScheduler
+import com.example.ui.state.DailyChallengeGenerator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -18,6 +22,8 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Calendar
+import kotlin.random.Random
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -64,22 +70,76 @@ class ExampleRobolectricTest {
 
     val emitted = repo.streakStateFlow.first()
     assertEquals(2, emitted.currentStreak)
+    assertEquals(2, emitted.totalStudyDays)
+    assertEquals(2, repo.currentStreakFlow.first())
     assertTrue(emitted.studiedToday)
+
+    // Advance 1 day without studying -> streak is active but at risk
+    simulatedYesterday = "2026-11-17"
+    simulatedToday = "2026-11-18"
+    val atRiskState = repo.streakStateFlow.first()
+    assertEquals(2, atRiskState.currentStreak)
+    assertTrue(atRiskState.streakAtRisk)
+
+    // Skip a full day -> streak resets to 0 while longestStreak & totalStudyDays remain preserved
+    simulatedYesterday = "2026-11-19"
+    simulatedToday = "2026-11-20"
+    repo.validateStreakForToday()
+    val resetState = repo.streakStateFlow.first()
+    assertEquals(0, resetState.currentStreak)
+    assertEquals(2, resetState.longestStreak)
+    assertEquals(2, resetState.totalStudyDays)
   }
 
   @Test
-  fun `preferences DataStore persists selected daily practice minutes goal`() = runTest {
+  fun `preferences DataStore persists selected daily practice minutes goal and reminder time`() = runTest {
     val testDataStore = PreferenceDataStoreFactory.create(
       scope = backgroundScope,
       produceFile = { tempFolder.newFile("test_prefs.preferences_pb") }
     )
     val prefsRepo = ThemePreferencesRepository(testDataStore)
-    assertEquals(15, prefsRepo.preferencesFlow.first().dailyGoalMinutes)
+    val initial = prefsRepo.preferencesFlow.first()
+    assertEquals(15, initial.dailyGoalMinutes)
+    assertFalse(initial.reminderEnabled)
 
     prefsRepo.setDailyGoalMinutes(20)
+    prefsRepo.setReminderSettings(enabled = true, hour = 18, minute = 30)
     val updated = prefsRepo.preferencesFlow.first()
     assertEquals(20, updated.dailyGoalMinutes)
     assertEquals(100, updated.dailyGoalXp)
+    assertTrue(updated.reminderEnabled)
+    assertEquals(18, updated.reminderHour)
+    assertEquals(30, updated.reminderMinute)
+  }
+
+  @Test
+  fun `daily reminder scheduler computes same-day future time and next-day rollover`() {
+    val baseNow = Calendar.getInstance().apply {
+      set(2026, Calendar.NOVEMBER, 30, 14, 0, 0)
+      set(Calendar.MILLISECOND, 0)
+    }
+
+    // Future time today (18:30) should stay on Nov 30
+    val sameDayTrigger = DailyGoalReminderScheduler.computeNextTriggerTimeMillis(
+      hour = 18,
+      minute = 30,
+      nowMillis = baseNow.timeInMillis
+    )
+    val sameDayCal = Calendar.getInstance().apply { timeInMillis = sameDayTrigger }
+    assertEquals(30, sameDayCal.get(Calendar.DAY_OF_MONTH))
+    assertEquals(18, sameDayCal.get(Calendar.HOUR_OF_DAY))
+    assertEquals(30, sameDayCal.get(Calendar.MINUTE))
+
+    // Already-passed time today (09:00) should roll over to Dec 1
+    val nextDayTrigger = DailyGoalReminderScheduler.computeNextTriggerTimeMillis(
+      hour = 9,
+      minute = 0,
+      nowMillis = baseNow.timeInMillis
+    )
+    val nextDayCal = Calendar.getInstance().apply { timeInMillis = nextDayTrigger }
+    assertEquals(Calendar.DECEMBER, nextDayCal.get(Calendar.MONTH))
+    assertEquals(1, nextDayCal.get(Calendar.DAY_OF_MONTH))
+    assertEquals(9, nextDayCal.get(Calendar.HOUR_OF_DAY))
   }
 
   @Test
@@ -139,6 +199,62 @@ class ExampleRobolectricTest {
     } finally {
       db.close()
     }
+  }
+
+  @Test
+  fun `daily challenge generator builds 5 multiple-choice questions prioritizing recently practiced words`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      repo.ensureSeeded()
+      val words = repo.allWords.first()
+
+      // Mark 3 specific words as recently practiced in Firestore progress
+      val practicedIds = words.take(3).map { it.wordId }
+      val progressMap = practicedIds.associateWithIndexed { idx, wordId ->
+        WordProgressDoc(
+          wordId = wordId,
+          reviewCount = (idx + 2).toLong(),
+          masteryLevel = 2L,
+          lastReviewedDayKey = "2026-11-30"
+        )
+      }
+
+      val challenge = DailyChallengeGenerator.buildFiveQuestionChallenge(
+        allWords = words,
+        wordProgressMap = progressMap,
+        questionCount = 5,
+        random = Random(42)
+      )
+
+      assertEquals(5, challenge.totalQuestions)
+      assertEquals(3, challenge.usedRecentlyPracticedCount)
+      assertEquals(5, challenge.questions.map { it.targetWord.wordId }.distinct().size)
+
+      val challengeTargetIds = challenge.questions.map { it.targetWord.wordId }.toSet()
+      practicedIds.forEach { expectedId ->
+        assertTrue("Expected recently practiced word $expectedId in challenge", expectedId in challengeTargetIds)
+      }
+
+      challenge.questions.forEachIndexed { idx, q ->
+        assertEquals(idx + 1, q.questionNumber)
+        assertEquals(4, q.options.size)
+        assertEquals(4, q.options.map { it.wordId }.distinct().size)
+        assertTrue(q.options.any { it.wordId == q.targetWord.wordId })
+        assertEquals(q.targetWord.wordId in practicedIds, q.wasRecentlyPracticed)
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  private fun <T, V> List<T>.associateWithIndexed(valueTransform: (Int, T) -> V): Map<T, V> {
+    val result = LinkedHashMap<T, V>(size)
+    forEachIndexed { index, element -> result[element] = valueTransform(index, element) }
+    return result
   }
 }
 

@@ -23,10 +23,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -34,6 +38,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +76,10 @@ fun LearnPathScreen(
     onQuickStreakCheckIn: () -> Unit = {},
     onDailyGoalMinutesChange: (Int) -> Unit = {},
     onDailyGoalChange: (Int) -> Unit = {},
+    reminderSummaryText: String? = null,
+    onOpenGoalScreen: () -> Unit = {},
+    recentlyPracticedCount: Int = 0,
+    onStartDailyChallenge: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val todayXp = maxOf((profile?.todayXp ?: 0L).toInt(), streakState.todayXpEarned)
@@ -104,6 +113,13 @@ fun LearnPathScreen(
             }
 
             item {
+                DailyChallengeEntryCard(
+                    recentlyPracticedCount = recentlyPracticedCount,
+                    onStartDailyChallenge = onStartDailyChallenge
+                )
+            }
+
+            item {
                 DailyGoalSummaryCard(
                     todayXp = todayXp,
                     dailyGoalXp = dailyGoalXp,
@@ -112,7 +128,9 @@ fun LearnPathScreen(
                     completedLessonsCount = completedLessonsCount,
                     totalLessonsCount = lessons.size.coerceAtLeast(10),
                     onDailyGoalMinutesChange = onDailyGoalMinutesChange,
-                    onDailyGoalChange = onDailyGoalChange
+                    onDailyGoalChange = onDailyGoalChange,
+                    reminderSummaryText = reminderSummaryText,
+                    onOpenGoalScreen = onOpenGoalScreen
                 )
             }
 
@@ -274,6 +292,121 @@ private fun HeroDailyQuestCard(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyChallengeEntryCard(
+    recentlyPracticedCount: Int,
+    onStartDailyChallenge: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        ),
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("daily_challenge_entry_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(50.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Quiz,
+                            contentDescription = "Daily 5-Word Challenge",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Daily 5-Word Challenge",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Up to +58 XP",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (recentlyPracticedCount > 0) {
+                            "5 quick multiple-choice questions built from your $recentlyPracticedCount recently practiced Hebrew words with instant feedback."
+                        } else {
+                            "Test yourself with 5 quick multiple-choice Hebrew vocabulary questions and immediate answer feedback."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Button(
+                onClick = onStartDailyChallenge,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .minimumInteractiveComponentSize()
+                    .testTag("start_daily_challenge_button")
+            ) {
+                Text(
+                    text = "Start 5-Question Challenge",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }

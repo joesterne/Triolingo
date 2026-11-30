@@ -66,9 +66,12 @@ import com.example.data.local.StreakDataStoreRepository
 import com.example.data.local.StudyPreferences
 import com.example.data.local.ThemePreferencesRepository
 import com.example.data.remote.FirestoreSyncRepository
+import com.example.notifications.DailyGoalReminderScheduler
 import com.example.ui.AiStudioViewModel
 import com.example.ui.IvritViewModel
 import com.example.ui.components.GamifiedTopBar
+import com.example.ui.screens.DailyChallengeScreen
+import com.example.ui.screens.DailyGoalScreen
 import com.example.ui.screens.LearnPathScreen
 import com.example.ui.screens.LessonSessionOverlay
 import com.example.ui.screens.PracticeSpeakScreen
@@ -100,6 +103,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Mandatory App Check wiring with launch intent BEFORE setContent or ViewModels
         configureAppCheck(this, intent)
+        DailyGoalReminderScheduler.createNotificationChannel(this)
         enableEdgeToEdge()
 
         setContent {
@@ -207,6 +211,7 @@ private fun AuthenticatedIvritApp(
     val lessonProgressState by ivritViewModel.lessonProgressState.collectAsStateWithLifecycle()
     val activityState by ivritViewModel.activityState.collectAsStateWithLifecycle()
     val lessonSession by ivritViewModel.lessonSession.collectAsStateWithLifecycle()
+    val dailyChallengeState by ivritViewModel.dailyChallengeState.collectAsStateWithLifecycle()
     val practiceState by ivritViewModel.practiceState.collectAsStateWithLifecycle()
     val isAudioPlaying by ivritViewModel.isAudioPlaying.collectAsStateWithLifecycle()
     val isOnline by ivritViewModel.isOnline.collectAsStateWithLifecycle()
@@ -216,6 +221,7 @@ private fun AuthenticatedIvritApp(
     val liveVoiceState by aiViewModel.liveState.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableStateOf(MainTab.LEARN) }
+    var showDailyGoalScreen by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -233,6 +239,14 @@ private fun AuthenticatedIvritApp(
     val lessonProgressMap = remember(lessonProgressList) { lessonProgressList.associateBy { it.lessonId } }
     val activityList = (activityState as? UiState.Success)?.data.orEmpty()
     val effectiveStreak = maxOf(streakState.currentStreak, (profile?.currentStreak ?: 0L).toInt())
+    val recentlyPracticedCount = remember(allWords, wordProgressMap) {
+        allWords.count { word ->
+            val doc = wordProgressMap[word.wordId]
+            word.reviewCount > 0 ||
+                (doc?.reviewCount ?: 0L) > 0L ||
+                !doc?.lastReviewedDayKey.isNullOrBlank()
+        }
+    }
 
     val isDarkActive = isAppInDarkTheme(preferences.themeMode)
 
@@ -253,7 +267,8 @@ private fun AuthenticatedIvritApp(
                         isDarkTheme = isDarkActive,
                         onToggleNiqqud = ivritViewModel::toggleNiqqud,
                         onToggleTheme = { ivritViewModel.toggleDarkMode(isDarkActive) },
-                        modifier = Modifier.windowInsetsPadding(WindowInsets(0, 0, 0, 0))
+                        streakState = streakState,
+                        onStreakCheckInClick = ivritViewModel::recordQuickStreakCheckIn
                     )
                 },
                 bottomBar = {
@@ -326,6 +341,17 @@ private fun AuthenticatedIvritApp(
                             }
                         }
 
+                        val reminderSummary = if (preferences.reminderEnabled) {
+                            "Daily reminder scheduled for ${
+                                DailyGoalReminderScheduler.formatTime12Hour(
+                                    preferences.reminderHour,
+                                    preferences.reminderMinute
+                                )
+                            }"
+                        } else {
+                            null
+                        }
+
                         when (selectedTab) {
                             MainTab.LEARN -> LearnPathScreen(
                                 units = units,
@@ -340,7 +366,11 @@ private fun AuthenticatedIvritApp(
                                 onOpenDailyPronunciation = { selectedTab = MainTab.PRACTICE },
                                 onQuickStreakCheckIn = ivritViewModel::recordQuickStreakCheckIn,
                                 onDailyGoalMinutesChange = ivritViewModel::setDailyGoalMinutes,
-                                onDailyGoalChange = ivritViewModel::setDailyGoalXp
+                                onDailyGoalChange = ivritViewModel::setDailyGoalXp,
+                                reminderSummaryText = reminderSummary,
+                                onOpenGoalScreen = { showDailyGoalScreen = true },
+                                recentlyPracticedCount = recentlyPracticedCount,
+                                onStartDailyChallenge = ivritViewModel::startDailyChallenge
                             )
 
                             MainTab.VOCABULARY -> VocabularyScreen(
@@ -401,6 +431,7 @@ private fun AuthenticatedIvritApp(
                                 onToggleDynamicColor = ivritViewModel::toggleDynamicColor,
                                 onDailyGoalMinutesChange = ivritViewModel::setDailyGoalMinutes,
                                 onDailyGoalChange = ivritViewModel::setDailyGoalXp,
+                                onOpenGoalScreen = { showDailyGoalScreen = true },
                                 onToggleOfflinePack = ivritViewModel::toggleOfflinePack,
                                 onSignOut = {
                                     aiViewModel.endLiveConversation()
@@ -411,6 +442,36 @@ private fun AuthenticatedIvritApp(
                     }
                 }
             }
+        }
+
+        if (showDailyGoalScreen && lessonSession == null && dailyChallengeState == null) {
+            val todayXp = maxOf((profile?.todayXp ?: 0L).toInt(), streakState.todayXpEarned)
+            val completedLessonsCount = lessonProgressMap.values.count { it.completed }
+            DailyGoalScreen(
+                preferences = preferences,
+                streakState = streakState,
+                todayXp = todayXp,
+                completedLessonsCount = completedLessonsCount,
+                totalLessonsCount = lessons.size.coerceAtLeast(10),
+                onSelectGoalMinutes = ivritViewModel::setDailyGoalMinutes,
+                onUpdateReminderSchedule = ivritViewModel::updateDailyReminderSchedule,
+                onSendTestReminder = ivritViewModel::sendTestDailyReminder,
+                onBack = { showDailyGoalScreen = false }
+            )
+        }
+
+        val activeChallenge = dailyChallengeState
+        if (activeChallenge != null && lessonSession == null) {
+            DailyChallengeScreen(
+                state = activeChallenge,
+                showNiqqud = preferences.showNiqqud,
+                isAudioPlaying = isAudioPlaying,
+                onSpeakHebrew = ivritViewModel::speakHebrew,
+                onSelectAndSubmitAnswer = ivritViewModel::submitDailyChallengeAnswer,
+                onNextQuestion = ivritViewModel::advanceDailyChallenge,
+                onRestartChallenge = ivritViewModel::startDailyChallenge,
+                onExit = ivritViewModel::closeDailyChallenge
+            )
         }
 
         val activeLesson = lessonSession
