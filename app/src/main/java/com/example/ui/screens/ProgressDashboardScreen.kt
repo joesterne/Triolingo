@@ -22,11 +22,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -56,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.work.WorkInfo
 import com.example.data.local.AchievementBadgeEntity
 import com.example.data.local.DailyGoalPreset
 import com.example.data.local.HebrewWordEntity
@@ -87,6 +90,10 @@ fun ProgressDashboardScreen(
     activityList: List<StudyActivityDoc>,
     preferences: StudyPreferences,
     isOnline: Boolean,
+    offlineCachedLessonCount: Int = 10,
+    pendingSyncCount: Int = 0,
+    syncWorkState: WorkInfo.State? = null,
+    isSyncingNow: Boolean = false,
     onPracticeWord: (HebrewWordEntity) -> Unit,
     onThemeChange: (ThemeMode) -> Unit,
     onToggleDynamicColor: () -> Unit = {},
@@ -96,6 +103,8 @@ fun ProgressDashboardScreen(
     onOpenWeeklyProgress: (() -> Unit)? = null,
     onOpenProfile: (() -> Unit)? = null,
     onToggleOfflinePack: () -> Unit,
+    onSyncPendingNow: () -> Unit = {},
+    onRefreshOfflineCache: () -> Unit = {},
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -416,9 +425,9 @@ fun ProgressDashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CloudDone,
+                                imageVector = if (pendingSyncCount > 0 || isSyncingNow) Icons.Default.CloudSync else Icons.Default.CloudDone,
                                 contentDescription = "Cloud sync status",
-                                tint = MaterialTheme.colorScheme.secondary
+                                tint = if (pendingSyncCount > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -426,13 +435,21 @@ fun ProgressDashboardScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
+                                val workNote = when {
+                                    isSyncingNow || syncWorkState == WorkInfo.State.RUNNING ->
+                                        "Syncing $pendingSyncCount update(s) to Firestore..."
+                                    pendingSyncCount > 0 && !isOnline ->
+                                        "$pendingSyncCount offline update(s) queued • Auto-syncs when online"
+                                    pendingSyncCount > 0 ->
+                                        "$pendingSyncCount update(s) waiting for WorkManager Firestore sync"
+                                    isOnline -> "Real-time Firestore sync up to date"
+                                    else -> "Offline study active • Room cache ready"
+                                }
                                 Text(
-                                    text = buildString {
-                                        append(userEmail ?: "Signed in with Google")
-                                        append(if (isOnline) " • Real-time sync active" else " • Queued offline")
-                                    },
+                                    text = "${userEmail ?: "Signed in with Google"} • $workNote",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("firestore_sync_status_text")
                                 )
                             }
                         }
@@ -526,11 +543,11 @@ fun ProgressDashboardScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Offline Lesson Cache",
+                                    text = "Offline Lesson Cache (Room)",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Keep all 10 lessons & 45 flashcards ready offline",
+                                    text = "$offlineCachedLessonCount lessons & ${allWords.size} flashcards cached for offline access",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -540,6 +557,41 @@ fun ProgressDashboardScreen(
                                 onCheckedChange = { onToggleOfflinePack() },
                                 modifier = Modifier.testTag("offline_pack_switch")
                             )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onRefreshOfflineCache,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("refresh_offline_cache_button")
+                            ) {
+                                Text("Refresh Cache")
+                            }
+                            Button(
+                                onClick = onSyncPendingNow,
+                                enabled = !isSyncingNow,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("sync_now_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Sync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(
+                                    if (pendingSyncCount > 0) "Sync ($pendingSyncCount)" else "Sync Now"
+                                )
+                            }
                         }
 
                         OutlinedButton(

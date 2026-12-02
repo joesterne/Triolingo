@@ -107,6 +107,7 @@ fun DailyGoalScreen(
     onUpdateReminderSchedule: (enabled: Boolean, hour: Int, minute: Int) -> Unit,
     onSendTestReminder: () -> Unit,
     onBack: () -> Unit,
+    isWorkManagerScheduled: Boolean = preferences.reminderEnabled,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -481,9 +482,9 @@ fun DailyGoalScreen(
                                         )
                                         Text(
                                             text = if (preferences.reminderEnabled) {
-                                                "Scheduled daily for your $safeGoalMinutes-min Hebrew goal"
+                                                "WorkManager daily nudge for your $safeGoalMinutes-min Hebrew streak"
                                             } else {
-                                                "Get a gentle nudge at your chosen study time"
+                                                "Schedule a WorkManager reminder to protect your streak"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -512,6 +513,55 @@ fun DailyGoalScreen(
                                     },
                                     modifier = Modifier.testTag("daily_reminder_toggle")
                                 )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (preferences.reminderEnabled && isWorkManagerScheduled) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("workmanager_reminder_status")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (preferences.reminderEnabled && isWorkManagerScheduled) {
+                                            Icons.Default.CheckCircle
+                                        } else {
+                                            Icons.Default.Schedule
+                                        },
+                                        contentDescription = null,
+                                        tint = if (preferences.reminderEnabled && isWorkManagerScheduled) {
+                                            MaterialTheme.colorScheme.secondary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = when {
+                                            preferences.reminderEnabled && isWorkManagerScheduled ->
+                                                "WorkManager active • Repeats every 24h at your chosen time"
+                                            preferences.reminderEnabled ->
+                                                "WorkManager syncing daily streak reminder..."
+                                            else ->
+                                                "WorkManager reminder paused • Toggle on to protect your streak"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (preferences.reminderEnabled && isWorkManagerScheduled) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             }
 
                             // Selected Reminder Time Display & Time Picker Trigger

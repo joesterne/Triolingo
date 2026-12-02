@@ -1,7 +1,11 @@
 package com.example.data.local
 
+import androidx.room.Embedded
 import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
 import androidx.room.PrimaryKey
+import androidx.room.Relation
 
 @Entity(tableName = "hebrew_units")
 data class HebrewUnitEntity(
@@ -12,7 +16,18 @@ data class HebrewUnitEntity(
     val badgeLabel: String
 )
 
-@Entity(tableName = "hebrew_lessons")
+@Entity(
+    tableName = "hebrew_lessons",
+    foreignKeys = [
+        ForeignKey(
+            entity = HebrewUnitEntity::class,
+            parentColumns = ["unitId"],
+            childColumns = ["unitId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("unitId"), Index("orderIndex")]
+)
 data class HebrewLessonEntity(
     @PrimaryKey val lessonId: String,
     val unitId: String,
@@ -21,10 +36,25 @@ data class HebrewLessonEntity(
     val subtitle: String,
     val xpReward: Int,
     val estimatedMinutes: Int,
-    val cachedOffline: Boolean = true
+    val cachedOffline: Boolean = true,
+    val grammarNote: String = "",
+    val wordCount: Int = 0,
+    val cachedAtEpochMs: Long = 0L,
+    val lastSyncedAtEpochMs: Long? = null
 )
 
-@Entity(tableName = "hebrew_words")
+@Entity(
+    tableName = "hebrew_words",
+    foreignKeys = [
+        ForeignKey(
+            entity = HebrewLessonEntity::class,
+            parentColumns = ["lessonId"],
+            childColumns = ["lessonId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("unitId"), Index("lessonId")]
+)
 data class HebrewWordEntity(
     @PrimaryKey val wordId: String,
     val unitId: String,
@@ -40,7 +70,10 @@ data class HebrewWordEntity(
     val exampleTransliteration: String,
     val exampleEnglish: String,
     val masteryLevel: Int = 0,
-    val reviewCount: Int = 0
+    val reviewCount: Int = 0,
+    val correctCount: Int = 0,
+    val pronunciationBestScore: Int = 0,
+    val lastReviewedDayKey: String = ""
 ) {
     val translation: String
         get() = english
@@ -54,6 +87,76 @@ data class HebrewWordEntity(
     fun displayExample(showNiqqud: Boolean): String =
         if (showNiqqud) exampleHebrewNiqqud else exampleHebrewPlain
 }
+
+@Entity(
+    tableName = "cached_lesson_progress",
+    foreignKeys = [
+        ForeignKey(
+            entity = HebrewLessonEntity::class,
+            parentColumns = ["lessonId"],
+            childColumns = ["lessonId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("pendingCloudSync")]
+)
+data class CachedLessonProgressEntity(
+    @PrimaryKey val lessonId: String,
+    val completed: Boolean = false,
+    val bestScorePercent: Int = 0,
+    val xpEarned: Int = 0,
+    val completionsCount: Int = 0,
+    val lastCompletedEpochMs: Long = 0L,
+    val pendingCloudSync: Boolean = false
+)
+
+data class CachedLessonWithWords(
+    @Embedded val lesson: HebrewLessonEntity,
+    @Relation(
+        parentColumn = "lessonId",
+        entityColumn = "lessonId"
+    )
+    val words: List<HebrewWordEntity>,
+    @Relation(
+        parentColumn = "lessonId",
+        entityColumn = "lessonId"
+    )
+    val progress: CachedLessonProgressEntity?
+)
+
+object SyncOperationType {
+    const val WORD_REVIEW = "WORD_REVIEW"
+    const val LESSON_COMPLETION = "LESSON_COMPLETION"
+    const val PREFERENCES_UPDATE = "PREFERENCES_UPDATE"
+}
+
+object SyncQueueStatus {
+    const val PENDING = "PENDING"
+    const val IN_PROGRESS = "IN_PROGRESS"
+    const val FAILED = "FAILED"
+}
+
+@Entity(
+    tableName = "pending_progress_sync",
+    indices = [Index("userId"), Index("status"), Index("createdAtEpochMs")]
+)
+data class PendingProgressSyncEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val userId: String,
+    val syncType: String,
+    val targetId: String,
+    val hebrewText: String = "",
+    val isCorrect: Boolean = false,
+    val pronunciationScore: Int? = null,
+    val scorePercent: Int = 0,
+    val xpEarned: Int = 0,
+    val themePreference: String = "SYSTEM",
+    val dailyGoalXp: Int = 50,
+    val status: String = SyncQueueStatus.PENDING,
+    val retryCount: Int = 0,
+    val lastError: String? = null,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
 
 object AchievementCategory {
     const val STREAK = "STREAK"
@@ -83,5 +186,3 @@ data class AchievementBadgeEntity(
     val progressPercent: Int
         get() = ((currentValue * 100) / targetValue.coerceAtLeast(1)).coerceIn(0, 100)
 }
-
-

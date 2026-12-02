@@ -219,6 +219,12 @@ private fun AuthenticatedIvritApp(
     val practiceState by ivritViewModel.practiceState.collectAsStateWithLifecycle()
     val isAudioPlaying by ivritViewModel.isAudioPlaying.collectAsStateWithLifecycle()
     val isOnline by ivritViewModel.isOnline.collectAsStateWithLifecycle()
+    val reminderWorkScheduled by ivritViewModel.reminderWorkScheduled.collectAsStateWithLifecycle()
+    val cachedLessonProgressMap by ivritViewModel.cachedLessonProgressMap.collectAsStateWithLifecycle()
+    val offlineCachedLessonCount by ivritViewModel.offlineCachedLessonCount.collectAsStateWithLifecycle()
+    val pendingSyncCount by ivritViewModel.pendingSyncCount.collectAsStateWithLifecycle()
+    val syncWorkState by ivritViewModel.syncWorkState.collectAsStateWithLifecycle()
+    val isSyncingNow by ivritViewModel.isSyncingNow.collectAsStateWithLifecycle()
     val statusBanner by ivritViewModel.statusBanner.collectAsStateWithLifecycle()
     val newlyUnlockedBadge by ivritViewModel.newlyUnlockedBadge.collectAsStateWithLifecycle()
 
@@ -384,6 +390,9 @@ private fun AuthenticatedIvritApp(
                                 units = units,
                                 lessons = lessons,
                                 lessonProgressMap = lessonProgressMap,
+                                cachedLessonProgressMap = cachedLessonProgressMap,
+                                offlineCachedLessonCount = offlineCachedLessonCount,
+                                pendingSyncCount = pendingSyncCount,
                                 profile = profile,
                                 streakState = streakState,
                                 dailyGoalMinutes = preferences.dailyGoalMinutes,
@@ -451,6 +460,10 @@ private fun AuthenticatedIvritApp(
                                 activityList = activityList,
                                 preferences = preferences,
                                 isOnline = isOnline,
+                                offlineCachedLessonCount = offlineCachedLessonCount,
+                                pendingSyncCount = pendingSyncCount,
+                                syncWorkState = syncWorkState,
+                                isSyncingNow = isSyncingNow,
                                 onPracticeWord = { word ->
                                     ivritViewModel.selectPracticeWord(word)
                                     selectedTab = MainTab.PRACTICE
@@ -463,6 +476,8 @@ private fun AuthenticatedIvritApp(
                                 onOpenWeeklyProgress = { showWeeklyProgressScreen = true },
                                 onOpenProfile = { showProfileScreen = true },
                                 onToggleOfflinePack = ivritViewModel::toggleOfflinePack,
+                                onSyncPendingNow = ivritViewModel::syncPendingProgressNow,
+                                onRefreshOfflineCache = ivritViewModel::refreshOfflineLessonCache,
                                 onSignOut = {
                                     aiViewModel.endLiveConversation()
                                     signOut(credentialManager = credentialManager, scope = scope)
@@ -512,7 +527,10 @@ private fun AuthenticatedIvritApp(
 
         if (showDailyGoalScreen && lessonSession == null && dailyChallengeState == null) {
             val todayXp = maxOf((profile?.todayXp ?: 0L).toInt(), streakState.todayXpEarned)
-            val completedLessonsCount = lessonProgressMap.values.count { it.completed }
+            val completedLessonsCount = lessons.count { lesson ->
+                (lessonProgressMap[lesson.lessonId]?.completed == true) ||
+                    (cachedLessonProgressMap[lesson.lessonId]?.completed == true)
+            }.coerceAtLeast(lessonProgressMap.values.count { it.completed })
             DailyGoalScreen(
                 preferences = preferences,
                 streakState = streakState,
@@ -522,7 +540,8 @@ private fun AuthenticatedIvritApp(
                 onSelectGoalMinutes = ivritViewModel::setDailyGoalMinutes,
                 onUpdateReminderSchedule = ivritViewModel::updateDailyReminderSchedule,
                 onSendTestReminder = ivritViewModel::sendTestDailyReminder,
-                onBack = { showDailyGoalScreen = false }
+                onBack = { showDailyGoalScreen = false },
+                isWorkManagerScheduled = reminderWorkScheduled
             )
         }
 

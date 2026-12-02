@@ -2,15 +2,20 @@ package com.example.ui
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
 import com.example.data.ai.AudioRecorderHelper
 import com.example.data.ai.GeminiTutorService
 import com.example.data.ai.HebrewAudioPlayer
 import com.example.data.ai.PronunciationEvaluation
 import com.example.data.local.AchievementBadgeEntity
+import com.example.data.local.CachedLessonProgressEntity
+import com.example.data.local.CachedLessonWithWords
 import com.example.data.local.DailyMinutesLogEntry
 import com.example.data.local.DailyStreakState
 import com.example.data.local.HebrewLessonEntity
@@ -26,6 +31,9 @@ import com.example.data.remote.StudyActivityDoc
 import com.example.data.remote.UserStudyProfile
 import com.example.data.remote.WordProgressDoc
 import com.example.notifications.DailyGoalReminderScheduler
+import com.example.sync.FirestoreGatewayAdapter
+import com.example.sync.OfflineProgressSyncEngine
+import com.example.sync.ProgressSyncScheduler
 import com.example.ui.state.DailyChallengeAnswerRecord
 import com.example.ui.state.DailyChallengeGenerator
 import com.example.ui.state.DailyChallengeState
@@ -74,6 +82,30 @@ class IvritViewModel(
 
     val lessons: StateFlow<List<HebrewLessonEntity>> = localRepo.lessons
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val cachedLessonsWithWords: StateFlow<List<CachedLessonWithWords>> =
+        localRepo.cachedLessonsWithWords
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val offlineCachedLessonCount: StateFlow<Int> = localRepo.offlineCachedLessonCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
+
+    val cachedLessonProgressMap: StateFlow<Map<String, CachedLessonProgressEntity>> =
+        localRepo.cachedLessonProgress
+            .map { list -> list.associateBy { it.lessonId } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val pendingSyncCount: StateFlow<Int> = localRepo.observePendingSyncCount(currentUserId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
+
+    val syncWorkState: StateFlow<WorkInfo.State?> =
+        ProgressSyncScheduler.observeSyncWorkInfo(appContext)
+            .map { it?.state }
+            .catch { emit(null) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    private val _isSyncingNow = MutableStateFlow(false)
+    val isSyncingNow: StateFlow<Boolean> = _isSyncingNow.asStateFlow()
 
     val allWords: StateFlow<List<HebrewWordEntity>> = localRepo.allWords
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
@@ -155,21 +187,52 @@ class IvritViewModel(
     private val _newlyUnlockedBadge = MutableStateFlow<AchievementBadgeEntity?>(null)
     val newlyUnlockedBadge: StateFlow<AchievementBadgeEntity?> = _newlyUnlockedBadge.asStateFlow()
 
+    val reminderWorkScheduled: StateFlow<Boolean> =
+        DailyGoalReminderScheduler.observeDailyReminderWorkInfo(appContext)
+            .map { info ->
+                info != null && (info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING)
+            }
+            .catch { emit(false) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
+
     private val _isOnline = MutableStateFlow(checkOnline())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val syncEngine = OfflineProgressSyncEngine(
+        localRepo = localRepo,
+        remoteGateway = FirestoreGatewayAdapter(syncRepo)
+    )
+
     init {
+        registerConnectivityObserver()
         viewModelScope.launch {
             localRepo.ensureSeeded()
             streakRepo.validateStreakForToday()
             refreshAchievements()
-            val prefs = preferences.value
-            syncRepo.ensureUserProfile(
-                userId = currentUserId,
-                displayName = displayName,
-                themePreference = prefs.themeMode.name,
-                dailyGoalXp = prefs.dailyGoalXp
-            )
+            val prefs = prefsRepo.preferencesFlow.first()
+            if (prefs.reminderEnabled) {
+                DailyGoalReminderScheduler.scheduleDailyReminder(
+                    context = appContext,
+                    hour = prefs.reminderHour,
+                    minute = prefs.reminderMinute,
+                    dailyGoalMinutes = prefs.dailyGoalMinutes
+                )
+            }
+            if (checkOnline()) {
+                syncRepo.ensureUserProfile(
+                    userId = currentUserId,
+                    displayName = displayName,
+                    themePreference = prefs.themeMode.name,
+                    dailyGoalXp = prefs.dailyGoalXp
+                )
+            }
+            if (localRepo.getPendingSyncsForUser(currentUserId).isNotEmpty()) {
+                ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                if (checkOnline()) {
+                    flushPendingSyncsInternal(showBannerOnEmpty = false)
+                }
+            }
         }
         viewModelScope.launch {
             profileState.collect { state ->
@@ -198,6 +261,12 @@ class IvritViewModel(
                 val list = (state as? UiState.Success)?.data ?: return@collect
                 localRepo.syncMasteryFromCloud(list)
                 refreshAchievements()
+            }
+        }
+        viewModelScope.launch {
+            lessonProgressState.collect { state ->
+                val list = (state as? UiState.Success)?.data ?: return@collect
+                localRepo.syncLessonProgressFromCloud(list)
             }
         }
     }
@@ -250,8 +319,63 @@ class IvritViewModel(
         return UiState.Error(root.message ?: fallback)
     }
 
+    private fun registerConnectivityObserver() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val wasOffline = !_isOnline.value
+                _isOnline.value = true
+                if (wasOffline) {
+                    viewModelScope.launch {
+                        if (localRepo.getPendingSyncsForUser(currentUserId).isNotEmpty()) {
+                            ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                            flushPendingSyncsInternal(showBannerOnEmpty = false)
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                _isOnline.value = checkOnline()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val wasOffline = !_isOnline.value
+                _isOnline.value = hasInternet
+                if (wasOffline && hasInternet) {
+                    viewModelScope.launch {
+                        if (localRepo.getPendingSyncsForUser(currentUserId).isNotEmpty()) {
+                            ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                            flushPendingSyncsInternal(showBannerOnEmpty = false)
+                        }
+                    }
+                }
+            }
+        }
+        networkCallback = callback
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to register NetworkCallback: ${e.message}")
+            networkCallback = null
+        }
+    }
+
     fun refreshConnectivity() {
-        _isOnline.value = checkOnline()
+        val online = checkOnline()
+        _isOnline.value = online
+        if (online) {
+            viewModelScope.launch {
+                if (localRepo.getPendingSyncsForUser(currentUserId).isNotEmpty()) {
+                    ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                    flushPendingSyncsInternal(showBannerOnEmpty = false)
+                }
+            }
+        }
     }
 
     private fun checkOnline(): Boolean {
@@ -262,6 +386,126 @@ class IvritViewModel(
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    fun syncPendingProgressNow() {
+        viewModelScope.launch {
+            refreshConnectivity()
+            if (!_isOnline.value) {
+                ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                _statusBanner.value = "Offline — WorkManager will sync queued progress to Firestore when internet returns."
+                return@launch
+            }
+            flushPendingSyncsInternal(showBannerOnEmpty = true)
+        }
+    }
+
+    private suspend fun flushPendingSyncsInternal(showBannerOnEmpty: Boolean) {
+        if (_isSyncingNow.value) return
+        _isSyncingNow.value = true
+        try {
+            val summary = syncEngine.syncPendingForUser(currentUserId)
+            when {
+                summary.syncedCount > 0 && summary.remainingCount == 0 -> {
+                    _statusBanner.value = "Synced ${summary.syncedCount} offline progress update(s) to Firestore!"
+                }
+                summary.remainingCount > 0 -> {
+                    ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+                    _statusBanner.value = "Synced ${summary.syncedCount} update(s); ${summary.remainingCount} queued for retry."
+                }
+                showBannerOnEmpty -> {
+                    _statusBanner.value = "All Hebrew progress is up to date in Firestore."
+                }
+            }
+        } finally {
+            _isSyncingNow.value = false
+        }
+    }
+
+    private suspend fun syncWordReviewWithOfflineQueue(
+        wordId: String,
+        hebrewText: String,
+        isCorrect: Boolean,
+        pronunciationScore: Int?,
+        xpAwarded: Int
+    ) {
+        _isOnline.value = checkOnline()
+        if (_isOnline.value) {
+            val res = syncRepo.recordWordReview(
+                userId = currentUserId,
+                wordId = wordId,
+                hebrewText = hebrewText,
+                isCorrect = isCorrect,
+                pronunciationScore = pronunciationScore,
+                xpAwarded = xpAwarded
+            )
+            if (res.isSuccess) return
+        }
+        localRepo.enqueueWordReviewSync(
+            userId = currentUserId,
+            wordId = wordId,
+            hebrewText = hebrewText,
+            isCorrect = isCorrect,
+            pronunciationScore = pronunciationScore,
+            xpAwarded = xpAwarded
+        )
+        ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+    }
+
+    private suspend fun syncLessonCompletionWithOfflineQueue(
+        lessonId: String,
+        scorePercent: Int,
+        xpEarned: Int
+    ): Boolean {
+        _isOnline.value = checkOnline()
+        if (_isOnline.value) {
+            val res = syncRepo.recordLessonCompletion(
+                userId = currentUserId,
+                lessonId = lessonId,
+                scorePercent = scorePercent,
+                xpEarned = xpEarned
+            )
+            if (res.isSuccess) {
+                localRepo.recordLocalLessonCompletion(
+                    lessonId = lessonId,
+                    scorePercent = scorePercent,
+                    xpEarned = xpEarned,
+                    pendingCloudSync = false
+                )
+                return true
+            }
+        }
+        localRepo.recordLocalLessonCompletion(
+            lessonId = lessonId,
+            scorePercent = scorePercent,
+            xpEarned = xpEarned,
+            pendingCloudSync = true
+        )
+        localRepo.enqueueLessonCompletionSync(
+            userId = currentUserId,
+            lessonId = lessonId,
+            scorePercent = scorePercent,
+            xpEarned = xpEarned
+        )
+        ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+        return false
+    }
+
+    private suspend fun syncPreferencesWithOfflineQueue(
+        themePreference: String,
+        dailyGoalXp: Int
+    ) {
+        _isOnline.value = checkOnline()
+        if (_isOnline.value) {
+            val res = syncRepo.updatePreferences(currentUserId, themePreference, dailyGoalXp)
+            if (res.isSuccess) return
+        }
+        localRepo.enqueuePreferencesSync(
+            userId = currentUserId,
+            themePreference = themePreference,
+            dailyGoalXp = dailyGoalXp
+        )
+        ProgressSyncScheduler.scheduleSyncWhenConnected(appContext, currentUserId)
+    }
+
     fun clearBanner() {
         _statusBanner.value = null
     }
@@ -269,7 +513,7 @@ class IvritViewModel(
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch {
             prefsRepo.setThemeMode(mode)
-            syncRepo.updatePreferences(currentUserId, mode.name, preferences.value.dailyGoalXp)
+            syncPreferencesWithOfflineQueue(mode.name, preferences.value.dailyGoalXp)
         }
     }
 
@@ -295,7 +539,7 @@ class IvritViewModel(
             val safeMinutes = minutes.coerceIn(5, 120)
             val derivedXp = (safeMinutes * 5).coerceIn(10, 500)
             prefsRepo.setDailyGoalMinutes(safeMinutes)
-            syncRepo.updatePreferences(currentUserId, preferences.value.themeMode.name, derivedXp)
+            syncPreferencesWithOfflineQueue(preferences.value.themeMode.name, derivedXp)
             val currentPrefs = preferences.value
             if (currentPrefs.reminderEnabled) {
                 DailyGoalReminderScheduler.scheduleDailyReminder(
@@ -331,23 +575,21 @@ class IvritViewModel(
     }
 
     fun sendTestDailyReminder() {
-        val posted = DailyGoalReminderScheduler.showReminderNotification(
-            context = appContext,
-            dailyGoalMinutes = preferences.value.dailyGoalMinutes,
-            currentStreak = streakState.value.currentStreak,
-            isTestPreview = true
-        )
-        _statusBanner.value = if (posted) {
-            "Sent test Hebrew practice reminder notification!"
+        if (DailyGoalReminderScheduler.hasNotificationPermission(appContext)) {
+            DailyGoalReminderScheduler.enqueueImmediateReminderWork(
+                context = appContext,
+                dailyGoalMinutes = preferences.value.dailyGoalMinutes
+            )
+            _statusBanner.value = "Queued daily Hebrew streak reminder via WorkManager!"
         } else {
-            "Enable notification permission to preview reminder alerts."
+            _statusBanner.value = "Enable notification permission to preview reminder alerts."
         }
     }
 
     fun setDailyGoalXp(xp: Int) {
         viewModelScope.launch {
             prefsRepo.setDailyGoalXp(xp)
-            syncRepo.updatePreferences(currentUserId, preferences.value.themeMode.name, xp)
+            syncPreferencesWithOfflineQueue(preferences.value.themeMode.name, xp)
         }
     }
 
@@ -357,10 +599,18 @@ class IvritViewModel(
             prefsRepo.setOfflinePackEnabled(next)
             localRepo.setOfflineCached(next)
             _statusBanner.value = if (next) {
-                "All 10 Hebrew lessons cached for offline study."
+                "All 10 Hebrew lessons & grammar notes cached in Room for offline study."
             } else {
-                "Offline cache flag cleared (bundled lessons remain accessible)."
+                "Offline cache flag cleared (local curriculum remains accessible)."
             }
+        }
+    }
+
+    fun refreshOfflineLessonCache() {
+        viewModelScope.launch {
+            prefsRepo.setOfflinePackEnabled(true)
+            val count = localRepo.cacheAllLessonsForOffline()
+            _statusBanner.value = "Cached $count Hebrew lessons & ${allWords.value.size} words in Room for offline access."
         }
     }
 
@@ -464,8 +714,7 @@ class IvritViewModel(
             localRepo.recordLocalWordReview(ex.targetWord.wordId, isCorrect)
             streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
             refreshAchievements()
-            syncRepo.recordWordReview(
-                userId = currentUserId,
+            syncWordReviewWithOfflineQueue(
                 wordId = ex.targetWord.wordId,
                 hebrewText = ex.targetWord.hebrewPlain,
                 isCorrect = isCorrect,
@@ -481,8 +730,7 @@ class IvritViewModel(
             refreshAchievements()
             val firstWord = allWords.value.firstOrNull()
             if (firstWord != null) {
-                syncRepo.recordWordReview(
-                    userId = currentUserId,
+                syncWordReviewWithOfflineQueue(
                     wordId = firstWord.wordId,
                     hebrewText = firstWord.hebrewPlain,
                     isCorrect = true,
@@ -563,14 +811,13 @@ class IvritViewModel(
                     )
                 }
                 val xpAwarded = if (passed) 10 else 3
-                localRepo.recordLocalWordReview(ex.targetWord.wordId, passed)
+                localRepo.recordLocalWordReview(ex.targetWord.wordId, passed, eval.score)
                 streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded)
                 if (eval.score >= 95) {
                     streakRepo.recordPerfectPronunciation()
                 }
                 refreshAchievements()
-                syncRepo.recordWordReview(
-                    userId = currentUserId,
+                syncWordReviewWithOfflineQueue(
                     wordId = ex.targetWord.wordId,
                     hebrewText = ex.targetWord.hebrewPlain,
                     isCorrect = passed,
@@ -612,14 +859,14 @@ class IvritViewModel(
                     xpEarned = xp,
                     minutesPracticed = state.lesson.estimatedMinutes.coerceAtLeast(1)
                 )
-                val res = syncRepo.recordLessonCompletion(
-                    userId = currentUserId,
+                refreshAchievements()
+                val synced = syncLessonCompletionWithOfflineQueue(
                     lessonId = state.lesson.lessonId,
                     scorePercent = pct,
                     xpEarned = xp
                 )
-                if (res.isFailure) {
-                    _statusBanner.value = "Saved locally; will sync to cloud when online."
+                if (!synced) {
+                    _statusBanner.value = "Saved offline in Room; WorkManager will sync to Firestore when online."
                 }
             }
         } else {
@@ -699,8 +946,7 @@ class IvritViewModel(
             localRepo.recordLocalWordReview(question.targetWord.wordId, isCorrect)
             streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
             refreshAchievements()
-            syncRepo.recordWordReview(
-                userId = currentUserId,
+            syncWordReviewWithOfflineQueue(
                 wordId = question.targetWord.wordId,
                 hebrewText = question.targetWord.hebrewPlain,
                 isCorrect = isCorrect,
@@ -872,14 +1118,13 @@ class IvritViewModel(
                     )
                 }
                 val xpAwarded = if (eval.passed) 12 else 4
-                localRepo.recordLocalWordReview(word.wordId, eval.passed)
+                localRepo.recordLocalWordReview(word.wordId, eval.passed, eval.score)
                 streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
                 if (eval.score >= 95) {
                     streakRepo.recordPerfectPronunciation()
                 }
                 refreshAchievements()
-                syncRepo.recordWordReview(
-                    userId = currentUserId,
+                syncWordReviewWithOfflineQueue(
                     wordId = word.wordId,
                     hebrewText = word.hebrewPlain,
                     isCorrect = eval.passed,
@@ -921,8 +1166,7 @@ class IvritViewModel(
             refreshAchievements()
             val word = allWords.value.firstOrNull { it.wordId == wordId }
             if (word != null) {
-                syncRepo.recordWordReview(
-                    userId = currentUserId,
+                syncWordReviewWithOfflineQueue(
                     wordId = wordId,
                     hebrewText = word.hebrewPlain,
                     isCorrect = masteryLevel >= 3,
@@ -955,8 +1199,7 @@ class IvritViewModel(
             )
             streakRepo.recordDailyStudyActivity(xpEarned = 10, minutesPracticed = 2)
             refreshAchievements()
-            syncRepo.recordWordReview(
-                userId = currentUserId,
+            syncWordReviewWithOfflineQueue(
                 wordId = created.wordId,
                 hebrewText = created.hebrewPlain,
                 isCorrect = masteryLevel >= 1,
@@ -971,6 +1214,11 @@ class IvritViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        networkCallback?.let { cb ->
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         audioPlayer.release()
     }
 }

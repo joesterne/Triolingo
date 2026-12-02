@@ -4,17 +4,33 @@ import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.ListenableWorker
+import androidx.work.NetworkType
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
+import androidx.work.workDataOf
+import com.example.data.local.DailyStreakState
 import com.example.data.local.IvritDatabase
 import com.example.data.local.LocalCurriculumRepository
 import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.SyncOperationType
+import com.example.data.local.SyncQueueStatus
 import com.example.data.local.ThemePreferencesRepository
 import com.example.data.remote.WordProgressDoc
 import com.example.notifications.DailyGoalReminderScheduler
+import com.example.notifications.DailyHebrewReminderWorker
+import com.example.sync.FirestoreProgressSyncWorker
+import com.example.sync.OfflineProgressSyncEngine
+import com.example.sync.ProgressRemoteSyncGateway
+import com.example.sync.ProgressSyncScheduler
 import com.example.ui.state.DailyChallengeGenerator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -336,6 +352,225 @@ class ExampleRobolectricTest {
       assertTrue(persistedBadges["badge_words_100"]?.unlocked == true)
       assertTrue(persistedBadges["badge_perfect_pronunciation"]?.unlocked == true)
       assertFalse(persistedBadges["badge_streak_14"]?.unlocked == true)
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `workManager scheduler enqueues daily reminder work cancels cleanly and worker executes`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    val workManager = WorkManager.getInstance(context)
+
+    // 1. Schedule daily WorkManager periodic reminder
+    DailyGoalReminderScheduler.scheduleDailyReminder(
+      context = context,
+      hour = 19,
+      minute = 30,
+      dailyGoalMinutes = 15
+    )
+
+    val scheduledInfos = workManager
+      .getWorkInfosForUniqueWork(DailyGoalReminderScheduler.UNIQUE_DAILY_REMINDER_WORK)
+      .get()
+    assertEquals(1, scheduledInfos.size)
+    assertEquals(WorkInfo.State.ENQUEUED, scheduledInfos.first().state)
+    assertTrue(DailyGoalReminderScheduler.TAG_DAILY_REMINDER_WORK in scheduledInfos.first().tags)
+
+    // 2. Verify streak-preserving reminder copy variants
+    val atRiskCopy = DailyHebrewReminderWorker.buildReminderCopy(
+      dailyGoalMinutes = 15,
+      streakState = DailyStreakState(currentStreak = 6, studiedToday = false),
+      isTestPreview = false
+    )
+    assertTrue(atRiskCopy.title.contains("6-day"))
+    assertTrue(atRiskCopy.body.contains("15-min"))
+
+    val completedCopy = DailyHebrewReminderWorker.buildReminderCopy(
+      dailyGoalMinutes = 15,
+      streakState = DailyStreakState(currentStreak = 6, studiedToday = true, todayMinutesPracticed = 15),
+      isTestPreview = false
+    )
+    assertTrue(completedCopy.title.contains("Streak Safe"))
+
+    // 3. Execute CoroutineWorker directly via TestListenableWorkerBuilder
+    val worker = TestListenableWorkerBuilder<DailyHebrewReminderWorker>(context)
+      .setInputData(
+        workDataOf(
+          DailyHebrewReminderWorker.KEY_GOAL_MINUTES to 15,
+          DailyHebrewReminderWorker.KEY_IS_TEST_PREVIEW to true
+        )
+      )
+      .build()
+    val result = worker.doWork()
+    assertEquals(ListenableWorker.Result.success(), result)
+
+    // 4. Cancel unique periodic WorkManager reminder
+    DailyGoalReminderScheduler.cancelDailyReminder(context)
+    val cancelledInfos = workManager
+      .getWorkInfosForUniqueWork(DailyGoalReminderScheduler.UNIQUE_DAILY_REMINDER_WORK)
+      .get()
+    assertEquals(1, cancelledInfos.size)
+    assertEquals(WorkInfo.State.CANCELLED, cancelledInfos.first().state)
+  }
+
+  @Test
+  fun `room caches all hebrew lessons with words grammar notes and offline completion progress`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      val cachedCount = repo.cacheAllLessonsForOffline()
+      assertEquals(10, cachedCount)
+      assertEquals(10, repo.offlineCachedLessonCount.first())
+
+      val cachedRelations = repo.cachedLessonsWithWords.first()
+      assertEquals(10, cachedRelations.size)
+      assertTrue(cachedRelations.all { it.lesson.cachedOffline && it.lesson.grammarNote.isNotBlank() })
+      assertTrue(cachedRelations.all { it.words.isNotEmpty() })
+
+      val firstLesson = repo.getCachedLessonWithWords("u1_l1")
+      assertNotNull(firstLesson)
+      assertEquals(5, firstLesson?.words?.size)
+      assertTrue(firstLesson?.lesson?.cachedAtEpochMs ?: 0L > 0L)
+
+      // Complete lesson while offline -> cached locally with pendingCloudSync = true
+      val savedProgress = repo.recordLocalLessonCompletion(
+        lessonId = "u1_l1",
+        scorePercent = 92,
+        xpEarned = 35,
+        pendingCloudSync = true
+      )
+      assertTrue(savedProgress.completed)
+      assertEquals(92, savedProgress.bestScorePercent)
+      assertTrue(savedProgress.pendingCloudSync)
+
+      val updatedRelation = repo.getCachedLessonWithWords("u1_l1")
+      assertEquals(92, updatedRelation?.progress?.bestScorePercent)
+      assertTrue(updatedRelation?.progress?.pendingCloudSync == true)
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `offline progress sync queue persists in Room and syncs to Firestore when connected`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      repo.ensureSeeded()
+
+      val userA = "user_alpha"
+      val userB = "user_beta"
+      repo.recordLocalLessonCompletion("u1_l1", scorePercent = 88, xpEarned = 30, pendingCloudSync = true)
+      repo.enqueueWordReviewSync(userA, "w01_shalom", "שלום", isCorrect = true, pronunciationScore = 96, xpAwarded = 10)
+      repo.enqueueLessonCompletionSync(userA, "u1_l1", scorePercent = 88, xpEarned = 30)
+      repo.enqueuePreferencesSync(userA, "DARK", 75)
+      // Second preference update for same user should replace previous preference item
+      repo.enqueuePreferencesSync(userA, "LIGHT", 100)
+      // Item belonging to a different user must stay isolated
+      repo.enqueueWordReviewSync(userB, "w03_toda", "תודה", isCorrect = true, pronunciationScore = null, xpAwarded = 5)
+
+      assertEquals(3, repo.observePendingSyncCount(userA).first())
+      assertEquals(1, repo.observePendingSyncCount(userB).first())
+
+      // Verify WorkManager schedules connected sync with NetworkType.CONNECTED constraint
+      ProgressSyncScheduler.scheduleSyncWhenConnected(context, userA)
+      val workInfos = WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWork(ProgressSyncScheduler.UNIQUE_PROGRESS_SYNC_WORK)
+        .get()
+      assertEquals(1, workInfos.size)
+      assertEquals(NetworkType.CONNECTED, workInfos.first().constraints.requiredNetworkType)
+
+      // 1. Simulate partial failure first (e.g. lesson completion fails transiently)
+      val failingGateway = object : ProgressRemoteSyncGateway {
+        override suspend fun recordWordReview(
+          userId: String,
+          wordId: String,
+          hebrewText: String,
+          isCorrect: Boolean,
+          pronunciationScore: Int?,
+          xpAwarded: Int
+        ) = Result.success(Unit)
+
+        override suspend fun recordLessonCompletion(
+          userId: String,
+          lessonId: String,
+          scorePercent: Int,
+          xpEarned: Int
+        ) = Result.failure<Unit>(IllegalStateException("Network interrupted"))
+
+        override suspend fun updatePreferences(
+          userId: String,
+          themePreference: String,
+          dailyGoalXp: Int
+        ) = Result.success(Unit)
+      }
+      val partialSummary = OfflineProgressSyncEngine(repo, failingGateway).syncPendingForUser(userA)
+      assertEquals(2, partialSummary.syncedCount)
+      assertEquals(1, partialSummary.failedCount)
+      assertEquals(1, partialSummary.remainingCount)
+      val failedItem = repo.getPendingSyncsForUser(userA).single()
+      assertEquals(SyncOperationType.LESSON_COMPLETION, failedItem.syncType)
+      assertEquals(SyncQueueStatus.FAILED, failedItem.status)
+      assertEquals(1, failedItem.retryCount)
+
+      // 2. Restore connection -> remaining item syncs cleanly & marks CachedLessonProgressEntity synced
+      val succeedingGateway = object : ProgressRemoteSyncGateway {
+        override suspend fun recordWordReview(
+          userId: String,
+          wordId: String,
+          hebrewText: String,
+          isCorrect: Boolean,
+          pronunciationScore: Int?,
+          xpAwarded: Int
+        ) = Result.success(Unit)
+
+        override suspend fun recordLessonCompletion(
+          userId: String,
+          lessonId: String,
+          scorePercent: Int,
+          xpEarned: Int
+        ) = Result.success(Unit)
+
+        override suspend fun updatePreferences(
+          userId: String,
+          themePreference: String,
+          dailyGoalXp: Int
+        ) = Result.success(Unit)
+      }
+      val restoredSummary = OfflineProgressSyncEngine(repo, succeedingGateway).syncPendingForUser(userA)
+      assertEquals(1, restoredSummary.syncedCount)
+      assertEquals(0, restoredSummary.failedCount)
+      assertEquals(0, restoredSummary.remainingCount)
+      assertEquals(0, repo.observePendingSyncCount(userA).first())
+      assertEquals(1, repo.observePendingSyncCount(userB).first())
+
+      val updatedLesson = repo.getCachedLessonWithWords("u1_l1")
+      assertFalse(updatedLesson?.progress?.pendingCloudSync == true)
+      assertNotNull(updatedLesson?.lesson?.lastSyncedAtEpochMs)
+
+      // 3. Running FirestoreProgressSyncWorker unauthenticated exits safely without touching Firestore
+      val worker = TestListenableWorkerBuilder<FirestoreProgressSyncWorker>(context)
+        .setInputData(workDataOf(FirestoreProgressSyncWorker.KEY_USER_ID to userA))
+        .build()
+      val workerResult = worker.doWork()
+      assertEquals(
+        ListenableWorker.Result.success(
+          workDataOf(
+            FirestoreProgressSyncWorker.KEY_SYNCED_COUNT to 0,
+            FirestoreProgressSyncWorker.KEY_REMAINING_COUNT to 0
+          )
+        ),
+        workerResult
+      )
     } finally {
       db.close()
     }

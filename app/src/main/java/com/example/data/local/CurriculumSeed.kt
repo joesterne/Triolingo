@@ -40,16 +40,126 @@ object CurriculumSeed {
     )
 
     val lessons = listOf(
-        HebrewLessonEntity("u1_l1", "u1_greetings", 1, "Warm Hellos", "Shalom, Boker Tov & Toda", 25, 3),
-        HebrewLessonEntity("u1_l2", "u1_greetings", 2, "Polite Introductions", "Names, Please & How are you?", 30, 4),
-        HebrewLessonEntity("u2_l1", "u2_cafe", 3, "Morning Coffee", "Espresso, tea, milk & sugar", 30, 4),
-        HebrewLessonEntity("u2_l2", "u2_cafe", 4, "At the Bakery", "Bread, water, delicious & check", 35, 4),
-        HebrewLessonEntity("u3_l1", "u3_travel", 5, "Streets & Places", "Where is the station, right & left", 35, 5),
-        HebrewLessonEntity("u3_l2", "u3_travel", 6, "Today & Tomorrow", "Time words & essential travel nouns", 40, 5),
-        HebrewLessonEntity("u4_l1", "u4_home", 7, "Family Circle", "Mother, father, brother & friend", 40, 5),
-        HebrewLessonEntity("u4_l2", "u4_home", 8, "Around the House", "Home, room, book & table", 40, 5),
-        HebrewLessonEntity("u5_l1", "u5_verbs", 9, "Everyday Actions", "Want, speak, understand & love", 45, 6),
-        HebrewLessonEntity("u5_l2", "u5_verbs", 10, "Real Conversations", "Yes, no, maybe & daily fluency", 50, 6)
+        HebrewLessonEntity(
+            lessonId = "u1_l1",
+            unitId = "u1_greetings",
+            orderIndex = 1,
+            title = "Warm Hellos",
+            subtitle = "Shalom, Boker Tov & Toda",
+            xpReward = 25,
+            estimatedMinutes = 3,
+            cachedOffline = true,
+            grammarNote = "Hebrew reads right-to-left. Adjective endings agree in gender, so 'tov' (טוֹב, good) stays masculine with masculine nouns like 'boker' (morning).",
+            wordCount = 5
+        ),
+        HebrewLessonEntity(
+            lessonId = "u1_l2",
+            unitId = "u1_greetings",
+            orderIndex = 2,
+            title = "Polite Introductions",
+            subtitle = "Names, Please & How are you?",
+            xpReward = 30,
+            estimatedMinutes = 4,
+            cachedOffline = true,
+            grammarNote = "Adding the suffix '-i' (י-) attaches 'my' directly to nouns: 'shem' (name) becomes 'shmi' (my name).",
+            wordCount = 5
+        ),
+        HebrewLessonEntity(
+            lessonId = "u2_l1",
+            unitId = "u2_cafe",
+            orderIndex = 3,
+            title = "Morning Coffee",
+            subtitle = "Espresso, tea, milk & sugar",
+            xpReward = 30,
+            estimatedMinutes = 4,
+            cachedOffline = true,
+            grammarNote = "Start polite café requests with 'Efshar...' (אֶפְשָׁר, May I have...) followed directly by the item — no separate word for 'to have' is needed.",
+            wordCount = 5
+        ),
+        HebrewLessonEntity(
+            lessonId = "u2_l2",
+            unitId = "u2_cafe",
+            orderIndex = 4,
+            title = "At the Bakery",
+            subtitle = "Bread, water, delicious & check",
+            xpReward = 35,
+            estimatedMinutes = 4,
+            cachedOffline = true,
+            grammarNote = "In Israeli cafés, 'Ha-cheshbon bevakasha' (הַחֶשְׁבּוֹן בְּבַקָּשָׁה) uses the prefix 'ha-' (הַ-) meaning 'the' attached right to the noun.",
+            wordCount = 4
+        ),
+        HebrewLessonEntity(
+            lessonId = "u3_l1",
+            unitId = "u3_travel",
+            orderIndex = 5,
+            title = "Streets & Places",
+            subtitle = "Where is the station, right & left",
+            xpReward = 35,
+            estimatedMinutes = 5,
+            cachedOffline = true,
+            grammarNote = "Ask location with 'Eifo ha-...' (אֵיפֹה הַ-, Where is the...?). Remember 'ha-' fuses to the front of any place noun.",
+            wordCount = 4
+        ),
+        HebrewLessonEntity(
+            lessonId = "u3_l2",
+            unitId = "u3_travel",
+            orderIndex = 6,
+            title = "Today & Tomorrow",
+            subtitle = "Time words & essential travel nouns",
+            xpReward = 40,
+            estimatedMinutes = 5,
+            cachedOffline = true,
+            grammarNote = "'Ha-yom' (הַיּוֹם) literally means 'the day' and translates to 'today', while 'machar' (מָחָר) means 'tomorrow'.",
+            wordCount = 4
+        ),
+        HebrewLessonEntity(
+            lessonId = "u4_l1",
+            unitId = "u4_home",
+            orderIndex = 7,
+            title = "Family Circle",
+            subtitle = "Mother, father, brother & friend",
+            xpReward = 40,
+            estimatedMinutes = 5,
+            cachedOffline = true,
+            grammarNote = "Masculine singular nouns typically shift to feminine with '-a' (ה-) or '-it': 'chaver' (חָבֵר, male friend) vs. 'chavera' (חֲבֵרָה, female friend).",
+            wordCount = 4
+        ),
+        HebrewLessonEntity(
+            lessonId = "u4_l2",
+            unitId = "u4_home",
+            orderIndex = 8,
+            title = "Around the House",
+            subtitle = "Home, room, book & table",
+            xpReward = 40,
+            estimatedMinutes = 5,
+            cachedOffline = true,
+            grammarNote = "The prefix 'ba-' (בְּ-/בַּ-) attaches to nouns for 'in / at the': 'ba-bayit' (בַּבַּיִת) means 'at home'.",
+            wordCount = 4
+        ),
+        HebrewLessonEntity(
+            lessonId = "u5_l1",
+            unitId = "u5_verbs",
+            orderIndex = 9,
+            title = "Everyday Actions",
+            subtitle = "Want, speak, understand & love",
+            xpReward = 45,
+            estimatedMinutes = 6,
+            cachedOffline = true,
+            grammarNote = "Present-tense Hebrew verbs inflect by gender and number only (not person): 'Ani rotze' (m.) / 'Ani rotza' (f.) both mean 'I want'.",
+            wordCount = 5
+        ),
+        HebrewLessonEntity(
+            lessonId = "u5_l2",
+            unitId = "u5_verbs",
+            orderIndex = 10,
+            title = "Real Conversations",
+            subtitle = "Yes, no, maybe & daily fluency",
+            xpReward = 50,
+            estimatedMinutes = 6,
+            cachedOffline = true,
+            grammarNote = "Combine 'Ani lo mevin' (אֲנִי לֹא מֵבִין, I don't understand) with 'Efshar le'at?' (Slowly, please?) to navigate real conversations effortlessly.",
+            wordCount = 5
+        )
     )
 
     val words = listOf(

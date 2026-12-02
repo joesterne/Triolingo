@@ -1,7 +1,6 @@
 package com.example.notifications
 
 import android.Manifest
-import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,17 +13,27 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.example.MainActivity
 import com.example.R
-import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.DailyStreakState
 import com.example.data.local.ThemePreferencesRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "DailyGoalReminder"
 
@@ -32,14 +41,13 @@ object DailyGoalReminderScheduler {
 
     const val CHANNEL_ID = "ivrit_daily_goal_reminders"
     const val CHANNEL_NAME = "Daily Hebrew Practice Reminders"
-    const val CHANNEL_DESCRIPTION = "Reminds you each day at your chosen goal time to practice Hebrew lessons and keep your streak alive."
+    const val CHANNEL_DESCRIPTION =
+        "WorkManager daily reminders that prompt you to finish your Hebrew lessons and protect your streak."
 
-    const val ACTION_DAILY_REMINDER = "com.example.notifications.ACTION_DAILY_HEBREW_REMINDER"
-    const val EXTRA_GOAL_MINUTES = "extra_goal_minutes"
-    const val EXTRA_REMINDER_HOUR = "extra_reminder_hour"
-    const val EXTRA_REMINDER_MINUTE = "extra_reminder_minute"
+    const val UNIQUE_DAILY_REMINDER_WORK = "ivrit_daily_hebrew_reminder_work"
+    const val UNIQUE_TEST_REMINDER_WORK = "ivrit_test_hebrew_reminder_work"
+    const val TAG_DAILY_REMINDER_WORK = "daily_hebrew_reminder"
 
-    private const val ALARM_REQUEST_CODE = 4201
     private const val NOTIFICATION_ID = 4202
     private const val TEST_NOTIFICATION_ID = 4203
 
@@ -92,6 +100,15 @@ object DailyGoalReminderScheduler {
         return target.timeInMillis
     }
 
+    fun computeInitialDelayMillis(
+        hour: Int,
+        minute: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Long {
+        val triggerAt = computeNextTriggerTimeMillis(hour, minute, nowMillis)
+        return (triggerAt - nowMillis).coerceAtLeast(0L)
+    }
+
     fun formatTime12Hour(hour: Int, minute: Int): String {
         val cal = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
@@ -114,63 +131,89 @@ object DailyGoalReminderScheduler {
         return "$dayWord at ${formatTime12Hour(hour, minute)}"
     }
 
+    /**
+     * Enqueues or updates the recurring 24-hour WorkManager task starting at the user's chosen time of day.
+     */
     fun scheduleDailyReminder(
         context: Context,
         hour: Int,
         minute: Int,
-        dailyGoalMinutes: Int
+        dailyGoalMinutes: Int,
+        nowMillis: Long = System.currentTimeMillis()
     ): Long {
         createNotificationChannel(context)
         val safeHour = hour.coerceIn(0, 23)
         val safeMinute = minute.coerceIn(0, 59)
-        val triggerAtMillis = computeNextTriggerTimeMillis(safeHour, safeMinute)
+        val safeGoal = dailyGoalMinutes.coerceIn(5, 120)
+        val triggerAtMillis = computeNextTriggerTimeMillis(safeHour, safeMinute, nowMillis)
+        val initialDelayMillis = (triggerAtMillis - nowMillis).coerceAtLeast(0L)
 
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        val pendingIntent = buildAlarmPendingIntent(
-            context = context,
-            hour = safeHour,
-            minute = safeMinute,
-            dailyGoalMinutes = dailyGoalMinutes.coerceIn(5, 120)
+        val workRequest = PeriodicWorkRequestBuilder<DailyHebrewReminderWorker>(
+            24L,
+            TimeUnit.HOURS
         )
-
-        if (alarmManager != null) {
-            try {
-                // Uses setAndAllowWhileIdle without requiring restricted SCHEDULE_EXACT_ALARM permission
-                alarmManager.setAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
-                    pendingIntent
+            .setInitialDelay(initialDelayMillis, TimeUnit.MILLISECONDS)
+            .setInputData(
+                workDataOf(
+                    DailyHebrewReminderWorker.KEY_GOAL_MINUTES to safeGoal,
+                    DailyHebrewReminderWorker.KEY_REMINDER_HOUR to safeHour,
+                    DailyHebrewReminderWorker.KEY_REMINDER_MINUTE to safeMinute,
+                    DailyHebrewReminderWorker.KEY_IS_TEST_PREVIEW to false
                 )
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Falling back to standard RTC_WAKEUP alarm", e)
-                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
-            }
-        }
+            )
+            .addTag(TAG_DAILY_REMINDER_WORK)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            UNIQUE_DAILY_REMINDER_WORK,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            workRequest
+        )
         return triggerAtMillis
     }
 
-    fun cancelDailyReminder(context: Context) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val intent = Intent(context, DailyGoalReminderReceiver::class.java).apply {
-            action = ACTION_DAILY_REMINDER
-        }
-        val existing = PendingIntent.getBroadcast(
-            context,
-            ALARM_REQUEST_CODE,
-            intent,
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    /**
+     * Enqueues an immediate one-time WorkManager reminder job so users can test the notification flow end-to-end.
+     */
+    fun enqueueImmediateReminderWork(
+        context: Context,
+        dailyGoalMinutes: Int
+    ) {
+        createNotificationChannel(context)
+        val testRequest = OneTimeWorkRequestBuilder<DailyHebrewReminderWorker>()
+            .setInputData(
+                workDataOf(
+                    DailyHebrewReminderWorker.KEY_GOAL_MINUTES to dailyGoalMinutes.coerceIn(5, 120),
+                    DailyHebrewReminderWorker.KEY_IS_TEST_PREVIEW to true
+                )
+            )
+            .addTag(TAG_DAILY_REMINDER_WORK)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            UNIQUE_TEST_REMINDER_WORK,
+            ExistingWorkPolicy.REPLACE,
+            testRequest
         )
-        if (existing != null) {
-            alarmManager.cancel(existing)
-            existing.cancel()
-        }
+    }
+
+    fun cancelDailyReminder(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_DAILY_REMINDER_WORK)
+    }
+
+    fun observeDailyReminderWorkInfo(context: Context): Flow<WorkInfo?> {
+        return WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWorkFlow(UNIQUE_DAILY_REMINDER_WORK)
+            .map { infos -> infos.firstOrNull() }
     }
 
     fun showReminderNotification(
         context: Context,
         dailyGoalMinutes: Int,
         currentStreak: Int,
-        isTestPreview: Boolean = false
+        isTestPreview: Boolean = false,
+        customTitle: String? = null,
+        customBody: String? = null
     ): Boolean {
         createNotificationChannel(context)
         if (!hasNotificationPermission(context)) {
@@ -188,16 +231,13 @@ object DailyGoalReminderScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (isTestPreview) {
-            "Shalom! Daily Hebrew Reminder Active"
-        } else {
-            "Shalom! Time for your $dailyGoalMinutes-min Hebrew goal"
-        }
-        val body = if (currentStreak > 0) {
-            "Protect your $currentStreak-day Hebrew streak with a quick vocabulary or pronunciation session."
-        } else {
-            "Spend $dailyGoalMinutes minutes practicing Hebrew words and accent drills today!"
-        }
+        val fallbackCopy = DailyHebrewReminderWorker.buildReminderCopy(
+            dailyGoalMinutes = dailyGoalMinutes,
+            streakState = DailyStreakState(currentStreak = currentStreak),
+            isTestPreview = isTestPreview
+        )
+        val title = customTitle ?: fallbackCopy.title
+        val body = customBody ?: fallbackCopy.body
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -220,74 +260,25 @@ object DailyGoalReminderScheduler {
             false
         }
     }
-
-    private fun buildAlarmPendingIntent(
-        context: Context,
-        hour: Int,
-        minute: Int,
-        dailyGoalMinutes: Int
-    ): PendingIntent {
-        val intent = Intent(context, DailyGoalReminderReceiver::class.java).apply {
-            action = ACTION_DAILY_REMINDER
-            putExtra(EXTRA_GOAL_MINUTES, dailyGoalMinutes)
-            putExtra(EXTRA_REMINDER_HOUR, hour)
-            putExtra(EXTRA_REMINDER_MINUTE, minute)
-        }
-        return PendingIntent.getBroadcast(
-            context,
-            ALARM_REQUEST_CODE,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
 }
 
 class DailyGoalReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val prefsRepo = ThemePreferencesRepository(context)
-                val streakRepo = StreakDataStoreRepository(context)
-                val prefs = prefsRepo.preferencesFlow.first()
-                val streakState = streakRepo.streakStateFlow.first()
-
-                when (intent.action) {
-                    Intent.ACTION_BOOT_COMPLETED -> {
-                        if (prefs.reminderEnabled) {
-                            DailyGoalReminderScheduler.scheduleDailyReminder(
-                                context = context,
-                                hour = prefs.reminderHour,
-                                minute = prefs.reminderMinute,
-                                dailyGoalMinutes = prefs.dailyGoalMinutes
-                            )
-                        }
-                    }
-
-                    DailyGoalReminderScheduler.ACTION_DAILY_REMINDER -> {
-                        if (prefs.reminderEnabled) {
-                            val goalMinutes = intent.getIntExtra(
-                                DailyGoalReminderScheduler.EXTRA_GOAL_MINUTES,
-                                prefs.dailyGoalMinutes
-                            )
-                            DailyGoalReminderScheduler.showReminderNotification(
-                                context = context,
-                                dailyGoalMinutes = goalMinutes,
-                                currentStreak = streakState.currentStreak,
-                                isTestPreview = false
-                            )
-                            // Re-schedule next day's reminder at the user's chosen time
-                            DailyGoalReminderScheduler.scheduleDailyReminder(
-                                context = context,
-                                hour = prefs.reminderHour,
-                                minute = prefs.reminderMinute,
-                                dailyGoalMinutes = prefs.dailyGoalMinutes
-                            )
-                        }
-                    }
+                val prefs = ThemePreferencesRepository(context).preferencesFlow.first()
+                if (prefs.reminderEnabled) {
+                    DailyGoalReminderScheduler.scheduleDailyReminder(
+                        context = context,
+                        hour = prefs.reminderHour,
+                        minute = prefs.reminderMinute,
+                        dailyGoalMinutes = prefs.dailyGoalMinutes
+                    )
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Error handling daily Hebrew reminder broadcast", e)
+                Log.e(TAG, "Error syncing WorkManager daily reminder after boot", e)
             } finally {
                 pendingResult.finish()
             }

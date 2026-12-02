@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.CachedLessonProgressEntity
 import com.example.data.local.DailyStreakState
 import com.example.data.local.HebrewLessonEntity
 import com.example.data.local.HebrewUnitEntity
@@ -66,6 +67,9 @@ fun LearnPathScreen(
     units: List<HebrewUnitEntity>,
     lessons: List<HebrewLessonEntity>,
     lessonProgressMap: Map<String, LessonProgressDoc>,
+    cachedLessonProgressMap: Map<String, CachedLessonProgressEntity> = emptyMap(),
+    offlineCachedLessonCount: Int = lessons.count { it.cachedOffline },
+    pendingSyncCount: Int = 0,
     profile: UserStudyProfile?,
     streakState: DailyStreakState,
     dailyGoalMinutes: Int = 15,
@@ -89,7 +93,10 @@ fun LearnPathScreen(
         todayMinutes.toFloat() / dailyGoalMinutes.coerceAtLeast(5).toFloat(),
         todayXp.toFloat() / dailyGoalXp.coerceAtLeast(10).toFloat()
     ).coerceIn(0f, 1f)
-    val completedLessonsCount = lessonProgressMap.values.count { it.completed }
+    val completedLessonsCount = lessons.count { lesson ->
+        (lessonProgressMap[lesson.lessonId]?.completed == true) ||
+            (cachedLessonProgressMap[lesson.lessonId]?.completed == true)
+    }.coerceAtLeast(lessonProgressMap.values.count { it.completed })
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -109,6 +116,9 @@ fun LearnPathScreen(
                     dailyGoalXp = dailyGoalXp,
                     goalRatio = goalRatio,
                     offlineCached = offlineCached,
+                    offlineCachedLessonCount = offlineCachedLessonCount,
+                    totalLessonsCount = lessons.size.coerceAtLeast(10),
+                    pendingSyncCount = pendingSyncCount,
                     onOpenDailyPronunciation = onOpenDailyPronunciation,
                     onOpenWeeklyProgress = onOpenWeeklyProgress
                 )
@@ -152,6 +162,7 @@ fun LearnPathScreen(
                 items(unitLessons.size, key = { idx -> unitLessons[idx].lessonId }) { idx ->
                     val lesson = unitLessons[idx]
                     val progress = lessonProgressMap[lesson.lessonId]
+                    val cachedProgress = cachedLessonProgressMap[lesson.lessonId]
                     val staggerOffset = when (idx % 3) {
                         0 -> (-24).dp
                         1 -> 24.dp
@@ -160,6 +171,7 @@ fun LearnPathScreen(
                     LessonPathNodeCard(
                         lesson = lesson,
                         progress = progress,
+                        cachedProgress = cachedProgress,
                         horizontalOffset = staggerOffset,
                         onClick = { onStartLesson(lesson) }
                     )
@@ -180,6 +192,9 @@ private fun HeroDailyQuestCard(
     dailyGoalXp: Int,
     goalRatio: Float,
     offlineCached: Boolean,
+    offlineCachedLessonCount: Int,
+    totalLessonsCount: Int,
+    pendingSyncCount: Int,
     onOpenDailyPronunciation: () -> Unit,
     onOpenWeeklyProgress: () -> Unit
 ) {
@@ -267,18 +282,25 @@ private fun HeroDailyQuestCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = Icons.Default.OfflinePin,
                         contentDescription = "Offline lessons ready",
-                        tint = MaterialTheme.colorScheme.secondary,
+                        tint = if (pendingSyncCount > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = if (offlineCached) "Offline Pack Active (10 Lessons)" else "Local Curriculum Ready",
+                        text = when {
+                            pendingSyncCount > 0 -> "$pendingSyncCount update(s) queued offline"
+                            offlineCached -> "$offlineCachedLessonCount/$totalLessonsCount Cached Offline"
+                            else -> "Local Curriculum Ready"
+                        },
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -494,11 +516,13 @@ private fun UnitBannerHeader(unit: HebrewUnitEntity, unitIndex: Int) {
 private fun LessonPathNodeCard(
     lesson: HebrewLessonEntity,
     progress: LessonProgressDoc?,
+    cachedProgress: CachedLessonProgressEntity?,
     horizontalOffset: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit
 ) {
-    val isDone = progress?.completed == true
-    val bestScore = progress?.bestScorePercent ?: 0L
+    val isDone = (progress?.completed == true) || (cachedProgress?.completed == true)
+    val bestScore = maxOf(progress?.bestScorePercent ?: 0L, (cachedProgress?.bestScorePercent ?: 0).toLong())
+    val pendingSync = cachedProgress?.pendingCloudSync == true
 
     Box(
         modifier = Modifier.fillMaxWidth(),
@@ -585,14 +609,14 @@ private fun LessonPathNodeCard(
                         }
                         if (isDone) {
                             Text(
-                                text = "Best $bestScore%",
+                                text = if (pendingSync) "Best $bestScore% • Queued" else "Best $bestScore%",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
+                                color = if (pendingSync) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
                                 fontWeight = FontWeight.Bold
                             )
                         } else {
                             Text(
-                                text = "~${lesson.estimatedMinutes} min",
+                                text = if (lesson.cachedOffline) "~${lesson.estimatedMinutes} min • Offline" else "~${lesson.estimatedMinutes} min",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
