@@ -63,6 +63,7 @@ import com.example.data.ai.HebrewAudioPlayer
 import com.example.data.local.IvritDatabase
 import com.example.data.local.LocalCurriculumRepository
 import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.StreakManager
 import com.example.data.local.StudyPreferences
 import com.example.data.local.ThemePreferencesRepository
 import com.example.data.remote.FirestoreSyncRepository
@@ -85,9 +86,11 @@ import com.example.ui.state.UiState
 import com.example.ui.theme.IvritQuestTheme
 import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.isAppInDarkTheme
+import androidx.lifecycle.lifecycleScope
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.launch
 
 private enum class MainTab(
     val label: String,
@@ -102,6 +105,8 @@ private enum class MainTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private val streakManager by lazy { StreakManager(applicationContext) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Mandatory App Check wiring with launch intent BEFORE setContent or ViewModels
@@ -130,6 +135,13 @@ class MainActivity : ComponentActivity() {
                     AppNavigation(prefsRepo = prefsRepo, preferences = preferences)
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch {
+            streakManager.recordAppActivity()
         }
     }
 }
@@ -190,7 +202,8 @@ private fun AuthenticatedIvritApp(
                     prefsRepo = prefsRepo,
                     geminiService = GeminiTutorService(),
                     audioPlayer = HebrewAudioPlayer(app),
-                    streakRepo = StreakDataStoreRepository(app)
+                    streakRepo = StreakDataStoreRepository(app),
+                    streakManager = StreakManager(app)
                 )
             }
         }
@@ -207,8 +220,16 @@ private fun AuthenticatedIvritApp(
     val lessons by ivritViewModel.lessons.collectAsStateWithLifecycle()
     val allWords by ivritViewModel.allWords.collectAsStateWithLifecycle()
     val vocabSearchQuery by ivritViewModel.vocabSearchQuery.collectAsStateWithLifecycle()
+    val dictionaryResults by ivritViewModel.dictionaryResults.collectAsStateWithLifecycle()
+    val dictionaryEntryCount by ivritViewModel.dictionaryEntryCount.collectAsStateWithLifecycle()
+    val dictionaryPartsOfSpeech by ivritViewModel.dictionaryPartsOfSpeech.collectAsStateWithLifecycle()
+    val dictionaryQuery by ivritViewModel.dictionaryQuery.collectAsStateWithLifecycle()
+    val dictionaryPosFilter by ivritViewModel.dictionaryPosFilter.collectAsStateWithLifecycle()
+    val dictionaryFavoritesOnly by ivritViewModel.dictionaryFavoritesOnly.collectAsStateWithLifecycle()
+    val selectedDictionaryEntry by ivritViewModel.selectedDictionaryEntry.collectAsStateWithLifecycle()
     val achievements by ivritViewModel.achievements.collectAsStateWithLifecycle()
     val streakState by ivritViewModel.streakState.collectAsStateWithLifecycle()
+    val activityStreak by ivritViewModel.activityStreakSnapshot.collectAsStateWithLifecycle()
     val weeklyMinutesLog by ivritViewModel.weeklyMinutesLog.collectAsStateWithLifecycle()
     val profileState by ivritViewModel.profileState.collectAsStateWithLifecycle()
     val wordProgressState by ivritViewModel.wordProgressState.collectAsStateWithLifecycle()
@@ -221,6 +242,9 @@ private fun AuthenticatedIvritApp(
     val isOnline by ivritViewModel.isOnline.collectAsStateWithLifecycle()
     val reminderWorkScheduled by ivritViewModel.reminderWorkScheduled.collectAsStateWithLifecycle()
     val cachedLessonProgressMap by ivritViewModel.cachedLessonProgressMap.collectAsStateWithLifecycle()
+    val localUserProgress by ivritViewModel.localUserProgress.collectAsStateWithLifecycle()
+    val vocabularyLists by ivritViewModel.vocabularyListsWithWords.collectAsStateWithLifecycle()
+    val selectedVocabularyListId by ivritViewModel.selectedVocabularyListId.collectAsStateWithLifecycle()
     val offlineCachedLessonCount by ivritViewModel.offlineCachedLessonCount.collectAsStateWithLifecycle()
     val pendingSyncCount by ivritViewModel.pendingSyncCount.collectAsStateWithLifecycle()
     val syncWorkState by ivritViewModel.syncWorkState.collectAsStateWithLifecycle()
@@ -251,7 +275,12 @@ private fun AuthenticatedIvritApp(
     val lessonProgressList = (lessonProgressState as? UiState.Success)?.data.orEmpty()
     val lessonProgressMap = remember(lessonProgressList) { lessonProgressList.associateBy { it.lessonId } }
     val activityList = (activityState as? UiState.Success)?.data.orEmpty()
-    val effectiveStreak = maxOf(streakState.currentStreak, (profile?.currentStreak ?: 0L).toInt())
+    val effectiveStreak = maxOf(
+        streakState.currentStreak,
+        activityStreak.currentStreak,
+        localUserProgress?.currentStreakDays ?: 0,
+        (profile?.currentStreak ?: 0L).toInt()
+    )
     val recentlyPracticedCount = remember(allWords, wordProgressMap) {
         allWords.count { word ->
             val doc = wordProgressMap[word.wordId]
@@ -292,7 +321,11 @@ private fun AuthenticatedIvritApp(
                 topBar = {
                     GamifiedTopBar(
                         streak = effectiveStreak,
-                        xpTotal = maxOf((profile?.xpTotal ?: 0L).toInt(), streakState.todayXpEarned),
+                        xpTotal = maxOf(
+                            (profile?.xpTotal ?: 0L).toInt(),
+                            localUserProgress?.totalXp ?: 0,
+                            streakState.todayXpEarned
+                        ),
                         isOnline = isOnline,
                         showNiqqud = preferences.showNiqqud,
                         isDarkTheme = isDarkActive,
@@ -423,7 +456,26 @@ private fun AuthenticatedIvritApp(
                                     selectedTab = MainTab.PRACTICE
                                 },
                                 searchQuery = vocabSearchQuery,
-                                onSearchQueryChange = ivritViewModel::setVocabSearchQuery
+                                onSearchQueryChange = ivritViewModel::setVocabSearchQuery,
+                                dictionaryEntries = dictionaryResults,
+                                dictionaryTotalCount = dictionaryEntryCount,
+                                dictionaryPartsOfSpeech = dictionaryPartsOfSpeech,
+                                dictionaryQuery = dictionaryQuery,
+                                dictionaryPosFilter = dictionaryPosFilter,
+                                dictionaryFavoritesOnly = dictionaryFavoritesOnly,
+                                selectedDictionaryEntryId = selectedDictionaryEntry?.entryId,
+                                onDictionaryQueryChange = ivritViewModel::setDictionaryQuery,
+                                onDictionaryPosFilterSelect = ivritViewModel::setDictionaryPosFilter,
+                                onDictionaryToggleFavorites = ivritViewModel::toggleDictionaryFavoritesOnly,
+                                onDictionarySelectEntry = ivritViewModel::selectDictionaryEntry,
+                                onDictionaryToggleBookmark = ivritViewModel::toggleDictionaryBookmark,
+                                vocabularyLists = vocabularyLists,
+                                selectedVocabularyListId = selectedVocabularyListId,
+                                onSelectVocabularyList = ivritViewModel::selectVocabularyList,
+                                onCreateVocabularyList = { title, hebTitle, desc ->
+                                    ivritViewModel.createVocabularyList(title, hebTitle, desc)
+                                },
+                                onAddWordToVocabularyList = ivritViewModel::addWordToVocabularyList
                             )
 
                             MainTab.PRACTICE -> PracticeSpeakScreen(
@@ -441,7 +493,8 @@ private fun AuthenticatedIvritApp(
                                 onEndLiveCall = { aiViewModel.endLiveConversation() },
                                 onNextWord = ivritViewModel::selectNextPracticeWord,
                                 onPreviousWord = ivritViewModel::selectPreviousPracticeWord,
-                                onReplayUserRecording = ivritViewModel::playLastUserRecording
+                                onReplayUserRecording = ivritViewModel::playLastUserRecording,
+                                onPronunciationActivityResult = ivritViewModel::recordExternalPronunciationResult
                             )
 
                             MainTab.TUTOR -> TutorChatScreen(

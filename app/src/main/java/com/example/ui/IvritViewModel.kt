@@ -16,15 +16,21 @@ import com.example.data.ai.PronunciationEvaluation
 import com.example.data.local.AchievementBadgeEntity
 import com.example.data.local.CachedLessonProgressEntity
 import com.example.data.local.CachedLessonWithWords
+import com.example.data.local.ActivityStreakSnapshot
 import com.example.data.local.DailyMinutesLogEntry
 import com.example.data.local.DailyStreakState
+import com.example.data.local.DictionaryEntryEntity
 import com.example.data.local.HebrewLessonEntity
 import com.example.data.local.HebrewUnitEntity
 import com.example.data.local.HebrewWordEntity
+import com.example.data.local.LessonStatus
 import com.example.data.local.LocalCurriculumRepository
 import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.StreakManager
 import com.example.data.local.StudyPreferences
 import com.example.data.local.ThemePreferencesRepository
+import com.example.data.local.UserProgressEntity
+import com.example.data.local.VocabularyListWithWords
 import com.example.data.remote.FirestoreSyncRepository
 import com.example.data.remote.LessonProgressDoc
 import com.example.data.remote.StudyActivityDoc
@@ -53,6 +59,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -72,7 +79,8 @@ class IvritViewModel(
     private val prefsRepo: ThemePreferencesRepository,
     private val geminiService: GeminiTutorService,
     private val audioPlayer: HebrewAudioPlayer,
-    private val streakRepo: StreakDataStoreRepository = StreakDataStoreRepository(appContext)
+    private val streakRepo: StreakDataStoreRepository = StreakDataStoreRepository(appContext),
+    private val streakManager: StreakManager = StreakManager(appContext)
 ) : ViewModel() {
 
     private val recorder = AudioRecorderHelper()
@@ -94,6 +102,23 @@ class IvritViewModel(
         localRepo.cachedLessonProgress
             .map { list -> list.associateBy { it.lessonId } }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val completedLessonsCount: StateFlow<Int> = localRepo.completedLessonsCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
+
+    val inProgressLessonsCount: StateFlow<Int> = localRepo.inProgressLessonsCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
+
+    val localUserProgress: StateFlow<UserProgressEntity?> =
+        localRepo.observeUserProgress(currentUserId.ifBlank { "local_user" })
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    val vocabularyListsWithWords: StateFlow<List<VocabularyListWithWords>> =
+        localRepo.vocabularyListsWithWords
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val _selectedVocabularyListId = MutableStateFlow<String?>(null)
+    val selectedVocabularyListId: StateFlow<String?> = _selectedVocabularyListId.asStateFlow()
 
     val pendingSyncCount: StateFlow<Int> = localRepo.observePendingSyncCount(currentUserId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
@@ -118,6 +143,41 @@ class IvritViewModel(
         .flatMapLatest { query -> localRepo.searchVocabularyWords(query) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    // --- Searchable Offline Hebrew Dictionary (Room-backed) ---
+
+    private val _dictionaryQuery = MutableStateFlow("")
+    val dictionaryQuery: StateFlow<String> = _dictionaryQuery.asStateFlow()
+
+    private val _dictionaryPosFilter = MutableStateFlow("")
+    val dictionaryPosFilter: StateFlow<String> = _dictionaryPosFilter.asStateFlow()
+
+    private val _dictionaryFavoritesOnly = MutableStateFlow(false)
+    val dictionaryFavoritesOnly: StateFlow<Boolean> = _dictionaryFavoritesOnly.asStateFlow()
+
+    private val _selectedDictionaryEntry = MutableStateFlow<DictionaryEntryEntity?>(null)
+    val selectedDictionaryEntry: StateFlow<DictionaryEntryEntity?> = _selectedDictionaryEntry.asStateFlow()
+
+    val dictionaryEntryCount: StateFlow<Int> = localRepo.dictionaryEntryCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
+
+    val dictionaryPartsOfSpeech: StateFlow<List<String>> = localRepo.dictionaryPartsOfSpeech
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val dictionaryResults: StateFlow<List<DictionaryEntryEntity>> = combine(
+        _dictionaryQuery,
+        _dictionaryPosFilter,
+        _dictionaryFavoritesOnly
+    ) { query, pos, favOnly -> Triple(query, pos, favOnly) }
+        .flatMapLatest { (query, pos, favOnly) ->
+            localRepo.searchOfflineDictionary(
+                query = query,
+                partOfSpeechFilter = pos,
+                favoritesOnly = favOnly
+            )
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
     val achievements: StateFlow<List<AchievementBadgeEntity>> = localRepo.achievements
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
@@ -134,6 +194,13 @@ class IvritViewModel(
                     completedDayKeys = emptySet()
                 )
             )
+        )
+
+    val activityStreakSnapshot: StateFlow<ActivityStreakSnapshot> = streakManager.streakSnapshotFlow
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000L),
+            ActivityStreakSnapshot()
         )
 
     val weeklyMinutesLog: StateFlow<List<DailyMinutesLogEntry>> = streakRepo.weeklyMinutesLogFlow
@@ -208,6 +275,16 @@ class IvritViewModel(
         registerConnectivityObserver()
         viewModelScope.launch {
             localRepo.ensureSeeded()
+            val resolvedUid = currentUserId.ifBlank { "local_user" }
+            if (localRepo.getUserProgressSnapshot(resolvedUid) == null) {
+                localRepo.upsertUserProgressSnapshot(
+                    UserProgressEntity(
+                        userId = resolvedUid,
+                        displayName = displayName.ifBlank { "Hebrew Learner" }
+                    )
+                )
+            }
+            streakManager.recordAppActivity()
             streakRepo.validateStreakForToday()
             refreshAchievements()
             val prefs = prefsRepo.preferencesFlow.first()
@@ -253,6 +330,19 @@ class IvritViewModel(
                     cloudActivityDayKeys = activityDays,
                     cloudMinutesByDay = cloudMinutesByDay
                 )
+                val resolvedUid = currentUserId.ifBlank { "local_user" }
+                val existingLocal = localRepo.getUserProgressSnapshot(resolvedUid)
+                localRepo.upsertUserProgressSnapshot(
+                    (existingLocal ?: UserProgressEntity(userId = resolvedUid)).copy(
+                        displayName = prof.displayName.ifBlank { displayName.ifBlank { "Hebrew Learner" } },
+                        totalXp = maxOf(existingLocal?.totalXp ?: 0, prof.xpTotal.toInt()),
+                        currentStreakDays = maxOf(existingLocal?.currentStreakDays ?: 0, prof.currentStreak.toInt()),
+                        longestStreakDays = maxOf(existingLocal?.longestStreakDays ?: 0, prof.longestStreak.toInt()),
+                        dailyGoalXp = prof.dailyGoalXp.toInt().coerceAtLeast(10),
+                        lastStudyDayKey = prof.lastStudyDayKey.ifBlank { existingLocal?.lastStudyDayKey.orEmpty() },
+                        pendingCloudSync = false
+                    )
+                )
                 refreshAchievements()
             }
         }
@@ -273,9 +363,13 @@ class IvritViewModel(
 
     private suspend fun refreshAchievements() {
         val cloudStreak = ((profileState.value as? UiState.Success)?.data?.longestStreak ?: 0L).toInt()
+        val appStreak = activityStreakSnapshot.value
         val bestConsecutiveDays = maxOf(
             streakState.value.currentStreak,
-            maxOf(streakState.value.longestStreak, cloudStreak)
+            maxOf(
+                maxOf(streakState.value.longestStreak, cloudStreak),
+                maxOf(appStreak.currentStreak, appStreak.longestStreak)
+            )
         )
         val cloudWordDocs = (wordProgressState.value as? UiState.Success)?.data ?: emptyList()
         val cloudMasteryMap = cloudWordDocs.associate { it.wordId to it.masteryLevel.toInt() }
@@ -453,7 +547,8 @@ class IvritViewModel(
     private suspend fun syncLessonCompletionWithOfflineQueue(
         lessonId: String,
         scorePercent: Int,
-        xpEarned: Int
+        xpEarned: Int,
+        totalExercises: Int = 0
     ): Boolean {
         _isOnline.value = checkOnline()
         if (_isOnline.value) {
@@ -468,6 +563,7 @@ class IvritViewModel(
                     lessonId = lessonId,
                     scorePercent = scorePercent,
                     xpEarned = xpEarned,
+                    totalExercises = totalExercises,
                     pendingCloudSync = false
                 )
                 return true
@@ -477,6 +573,7 @@ class IvritViewModel(
             lessonId = lessonId,
             scorePercent = scorePercent,
             xpEarned = xpEarned,
+            totalExercises = totalExercises,
             pendingCloudSync = true
         )
         localRepo.enqueueLessonCompletionSync(
@@ -678,6 +775,17 @@ class IvritViewModel(
                 lesson = lesson,
                 exercises = exercises
             )
+            localRepo.recordLessonInProgress(
+                lessonId = lesson.lessonId,
+                currentExerciseIndex = 0,
+                totalExercises = exercises.size
+            )
+            localRepo.recordUserProgressActivity(
+                userId = currentUserId.ifBlank { "local_user" },
+                displayName = displayName,
+                currentUnitId = lesson.unitId,
+                currentLessonId = lesson.lessonId
+            )
             // Auto-speak first audio exercise if it is LISTEN_AND_PICK
             exercises.firstOrNull()?.let { first ->
                 if (first.type == ExerciseType.LISTEN_AND_PICK) {
@@ -855,15 +963,28 @@ class IvritViewModel(
             val xp = state.lesson.xpReward + (state.correctCount * 2)
             _lessonSession.value = state.copy(isCompleted = true, xpEarned = xp)
             viewModelScope.launch {
-                streakRepo.recordDailyStudyActivity(
+                val studyUpdated = streakRepo.recordDailyStudyActivity(
                     xpEarned = xp,
                     minutesPracticed = state.lesson.estimatedMinutes.coerceAtLeast(1)
+                )
+                localRepo.recordUserProgressActivity(
+                    userId = currentUserId.ifBlank { "local_user" },
+                    displayName = displayName,
+                    xpDelta = xp,
+                    minutesDelta = state.lesson.estimatedMinutes.coerceAtLeast(1),
+                    currentStreakDays = studyUpdated.currentStreak,
+                    longestStreakDays = studyUpdated.longestStreak,
+                    currentUnitId = state.lesson.unitId,
+                    currentLessonId = state.lesson.lessonId,
+                    lessonsCompletedIncrement = 1,
+                    pendingCloudSync = !_isOnline.value
                 )
                 refreshAchievements()
                 val synced = syncLessonCompletionWithOfflineQueue(
                     lessonId = state.lesson.lessonId,
                     scorePercent = pct,
-                    xpEarned = xp
+                    xpEarned = xp,
+                    totalExercises = state.exercises.size
                 )
                 if (!synced) {
                     _statusBanner.value = "Saved offline in Room; WorkManager will sync to Firestore when online."
@@ -879,6 +1000,13 @@ class IvritViewModel(
                 quickHintText = null,
                 isLoadingHint = false
             )
+            viewModelScope.launch {
+                localRepo.recordLessonInProgress(
+                    lessonId = state.lesson.lessonId,
+                    currentExerciseIndex = nextIdx,
+                    totalExercises = state.exercises.size
+                )
+            }
             val nextEx = state.exercises[nextIdx]
             if (nextEx.type == ExerciseType.LISTEN_AND_PICK) {
                 speakHebrew(nextEx.targetWord.hebrewWithNiqqud)
@@ -1153,6 +1281,48 @@ class IvritViewModel(
         }
     }
 
+    fun recordExternalPronunciationResult(
+        wordId: String?,
+        targetHebrew: String,
+        accuracyScore: Int,
+        passed: Boolean
+    ) {
+        viewModelScope.launch {
+            val safeScore = accuracyScore.coerceIn(0, 100)
+            val xpAwarded = if (passed) 12 else 4
+            val resolvedWord = wordId?.let { id -> allWords.value.firstOrNull { it.wordId == id } }
+                ?: _practiceState.value.selectedWord
+            val resolvedWordId = resolvedWord?.wordId ?: wordId
+
+            if (!resolvedWordId.isNullOrBlank()) {
+                localRepo.recordLocalWordReview(resolvedWordId, passed, safeScore)
+            }
+            streakRepo.recordDailyStudyActivity(xpEarned = xpAwarded, minutesPracticed = 1)
+            if (safeScore >= 95) {
+                streakRepo.recordPerfectPronunciation()
+            }
+            refreshAchievements()
+
+            if (!resolvedWordId.isNullOrBlank()) {
+                syncWordReviewWithOfflineQueue(
+                    wordId = resolvedWordId,
+                    hebrewText = resolvedWord?.hebrewPlain ?: targetHebrew,
+                    isCorrect = passed,
+                    pronunciationScore = safeScore,
+                    xpAwarded = xpAwarded
+                )
+            }
+
+            if (_statusBanner.value == null) {
+                _statusBanner.value = if (passed) {
+                    "Speech Studio score: $safeScore% (+$xpAwarded XP saved)!"
+                } else {
+                    "Speech Studio attempt logged: $safeScore% (+$xpAwarded XP)."
+                }
+            }
+        }
+    }
+
     // --- Vocabulary Bank Room Operations ---
 
     fun setVocabSearchQuery(query: String) {
@@ -1208,6 +1378,86 @@ class IvritViewModel(
             )
             if (_statusBanner.value == null) {
                 _statusBanner.value = "Added \"${created.hebrewWithNiqqud}\" (${created.english}) to your vocabulary!"
+            }
+        }
+    }
+
+    // --- Offline Vocabulary Lists (Room) ---
+
+    fun selectVocabularyList(listId: String?) {
+        _selectedVocabularyListId.value = listId
+    }
+
+    fun createVocabularyList(
+        title: String,
+        hebrewTitle: String = "",
+        description: String = "",
+        category: String = "Custom"
+    ) {
+        viewModelScope.launch {
+            val created = localRepo.createVocabularyList(
+                title = title,
+                hebrewTitle = hebrewTitle,
+                description = description,
+                category = category
+            )
+            _selectedVocabularyListId.value = created.listId
+            _statusBanner.value = "Created vocabulary list \"${created.title}\" offline in Room."
+        }
+    }
+
+    fun addWordToVocabularyList(listId: String, wordId: String) {
+        viewModelScope.launch {
+            localRepo.addWordToVocabularyList(listId = listId, wordId = wordId)
+            _statusBanner.value = "Saved word to offline vocabulary list."
+        }
+    }
+
+    fun removeWordFromVocabularyList(listId: String, wordId: String) {
+        viewModelScope.launch {
+            localRepo.removeWordFromVocabularyList(listId = listId, wordId = wordId)
+        }
+    }
+
+    fun toggleVocabularyListPinned(listId: String, currentlyPinned: Boolean) {
+        viewModelScope.launch {
+            localRepo.toggleVocabularyListPinned(listId = listId, pinned = !currentlyPinned)
+        }
+    }
+
+    fun deleteVocabularyList(listId: String) {
+        viewModelScope.launch {
+            localRepo.deleteVocabularyList(listId)
+            if (_selectedVocabularyListId.value == listId) {
+                _selectedVocabularyListId.value = null
+            }
+        }
+    }
+
+    // --- Offline Dictionary Operations ---
+
+    fun setDictionaryQuery(query: String) {
+        _dictionaryQuery.value = query
+    }
+
+    fun setDictionaryPosFilter(partOfSpeech: String) {
+        _dictionaryPosFilter.value = if (_dictionaryPosFilter.value == partOfSpeech) "" else partOfSpeech
+    }
+
+    fun toggleDictionaryFavoritesOnly() {
+        _dictionaryFavoritesOnly.value = !_dictionaryFavoritesOnly.value
+    }
+
+    fun selectDictionaryEntry(entry: DictionaryEntryEntity?) {
+        _selectedDictionaryEntry.value = entry
+    }
+
+    fun toggleDictionaryBookmark(entry: DictionaryEntryEntity) {
+        viewModelScope.launch {
+            val nextFav = !entry.isFavorite
+            localRepo.toggleDictionaryBookmark(entry.entryId, nextFav)
+            if (_selectedDictionaryEntry.value?.entryId == entry.entryId) {
+                _selectedDictionaryEntry.value = entry.copy(isFavorite = nextFav)
             }
         }
     }

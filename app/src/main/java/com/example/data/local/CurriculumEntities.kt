@@ -88,6 +88,12 @@ data class HebrewWordEntity(
         if (showNiqqud) exampleHebrewNiqqud else exampleHebrewPlain
 }
 
+object LessonStatus {
+    const val NOT_STARTED = "NOT_STARTED"
+    const val IN_PROGRESS = "IN_PROGRESS"
+    const val COMPLETED = "COMPLETED"
+}
+
 @Entity(
     tableName = "cached_lesson_progress",
     foreignKeys = [
@@ -98,15 +104,19 @@ data class HebrewWordEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index("pendingCloudSync")]
+    indices = [Index("pendingCloudSync"), Index("status")]
 )
 data class CachedLessonProgressEntity(
     @PrimaryKey val lessonId: String,
+    val status: String = LessonStatus.NOT_STARTED,
     val completed: Boolean = false,
     val bestScorePercent: Int = 0,
     val xpEarned: Int = 0,
     val completionsCount: Int = 0,
+    val currentExerciseIndex: Int = 0,
+    val totalExercises: Int = 0,
     val lastCompletedEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = lastCompletedEpochMs,
     val pendingCloudSync: Boolean = false
 )
 
@@ -122,6 +132,82 @@ data class CachedLessonWithWords(
         entityColumn = "lessonId"
     )
     val progress: CachedLessonProgressEntity?
+)
+
+@Entity(
+    tableName = "user_progress",
+    indices = [Index("pendingCloudSync"), Index("lastStudyDayKey")]
+)
+data class UserProgressEntity(
+    @PrimaryKey val userId: String = "local_user",
+    val displayName: String = "Hebrew Learner",
+    val totalXp: Int = 0,
+    val currentStreakDays: Int = 0,
+    val longestStreakDays: Int = 0,
+    val lessonsCompletedCount: Int = 0,
+    val wordsLearnedCount: Int = 0,
+    val masteredWordsCount: Int = 0,
+    val currentUnitId: String = "u1_greetings",
+    val currentLessonId: String = "u1_l1",
+    val dailyXpEarned: Int = 0,
+    val dailyGoalXp: Int = 50,
+    val dailyMinutesPracticed: Int = 0,
+    val dailyGoalMinutes: Int = 15,
+    val lastStudyDayKey: String = "",
+    val updatedAtEpochMs: Long = System.currentTimeMillis(),
+    val pendingCloudSync: Boolean = false
+)
+
+@Entity(
+    tableName = "vocabulary_lists",
+    indices = [Index("isPinned"), Index("category")]
+)
+data class VocabularyListEntity(
+    @PrimaryKey val listId: String,
+    val title: String,
+    val hebrewTitle: String = "",
+    val description: String = "",
+    val category: String = "Custom",
+    val isSystemDefault: Boolean = false,
+    val isPinned: Boolean = false,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "vocabulary_list_words",
+    primaryKeys = ["listId", "wordId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = VocabularyListEntity::class,
+            parentColumns = ["listId"],
+            childColumns = ["listId"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = HebrewWordEntity::class,
+            parentColumns = ["wordId"],
+            childColumns = ["wordId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("listId"), Index("wordId")]
+)
+data class VocabularyListWordCrossRef(
+    val listId: String,
+    val wordId: String,
+    val addedAtEpochMs: Long = System.currentTimeMillis(),
+    val sortOrder: Int = 0
+)
+
+data class VocabularyListWithWords(
+    @Embedded val list: VocabularyListEntity,
+    @Relation(
+        parentColumn = "listId",
+        entityColumn = "wordId",
+        associateBy = androidx.room.Junction(VocabularyListWordCrossRef::class)
+    )
+    val words: List<HebrewWordEntity>
 )
 
 object SyncOperationType {
@@ -185,4 +271,37 @@ data class AchievementBadgeEntity(
 
     val progressPercent: Int
         get() = ((currentValue * 100) / targetValue.coerceAtLeast(1)).coerceIn(0, 100)
+}
+
+@Entity(
+    tableName = "dictionary_entries",
+    indices = [
+        Index("hebrewPlain"),
+        Index("englishTranslation"),
+        Index("partOfSpeech"),
+        Index("wordId")
+    ]
+)
+data class DictionaryEntryEntity(
+    @PrimaryKey val entryId: String,
+    val wordId: String? = null,
+    val hebrewWithNiqqud: String,
+    val hebrewPlain: String,
+    val transliteration: String,
+    val englishTranslation: String,
+    val definition: String,
+    val partOfSpeech: String,
+    val hebrewRoot: String = "",
+    val exampleHebrewNiqqud: String,
+    val exampleHebrewPlain: String,
+    val exampleTransliteration: String,
+    val exampleEnglish: String,
+    val usageNotes: String = "",
+    val isFavorite: Boolean = false
+) {
+    fun displayHebrew(showNiqqud: Boolean): String =
+        if (showNiqqud) hebrewWithNiqqud else hebrewPlain
+
+    fun displayExample(showNiqqud: Boolean): String =
+        if (showNiqqud) exampleHebrewNiqqud else exampleHebrewPlain
 }

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.HebrewPronunciationActivity
 import com.example.data.ai.PronunciationEvaluation
 import com.example.data.ai.SyllableFeedback
 import com.example.data.local.HebrewWordEntity
@@ -101,7 +104,8 @@ fun PracticeSpeakScreen(
     modifier: Modifier = Modifier,
     onNextWord: () -> Unit = {},
     onPreviousWord: () -> Unit = {},
-    onReplayUserRecording: () -> Unit = {}
+    onReplayUserRecording: () -> Unit = {},
+    onPronunciationActivityResult: (wordId: String?, targetHebrew: String, accuracyScore: Int, passed: Boolean) -> Unit = { _, _, _, _ -> }
 ) {
     val context = LocalContext.current
     val activeWord = practiceState.selectedWord ?: allWords.firstOrNull()
@@ -125,6 +129,19 @@ fun PracticeSpeakScreen(
             onStartLiveCall(selectedScenario)
         } else {
             micPermissionError = "Microphone permission is required for Live Hebrew voice calls."
+        }
+    }
+
+    val speechActivityLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data ?: return@rememberLauncherForActivityResult
+            val score = data.getIntExtra(HebrewPronunciationActivity.EXTRA_ACCURACY_SCORE, 0)
+            val passed = data.getBooleanExtra(HebrewPronunciationActivity.EXTRA_PASSED, false)
+            val targetHebrew = data.getStringExtra(HebrewPronunciationActivity.EXTRA_TARGET_HEBREW).orEmpty()
+            val wordId = data.getStringExtra(HebrewPronunciationActivity.EXTRA_WORD_ID)
+            onPronunciationActivityResult(wordId, targetHebrew, score, passed)
         }
     }
 
@@ -174,6 +191,89 @@ fun PracticeSpeakScreen(
                         },
                         onReplayUserRecording = onReplayUserRecording
                     )
+                }
+            }
+
+            // 1B. Dedicated Real-Time Phrase Speech Comparison Activity
+            item {
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = "Real-time phrase comparison",
+                                        tint = MaterialTheme.colorScheme.onSecondary
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Live Phrase Pronunciation Lab",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Dedicated activity comparing your live microphone speech word-by-word against Hebrew phrases.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                val intent = if (activeWord != null && activeWord.exampleHebrewNiqqud.isNotBlank()) {
+                                    HebrewPronunciationActivity.createIntent(
+                                        context = context,
+                                        hebrewWithNiqqud = activeWord.exampleHebrewNiqqud,
+                                        hebrewPlain = activeWord.exampleHebrewPlain,
+                                        transliteration = activeWord.exampleTransliteration,
+                                        english = activeWord.exampleEnglish,
+                                        wordId = activeWord.wordId
+                                    )
+                                } else {
+                                    android.content.Intent(context, HebrewPronunciationActivity::class.java)
+                                }
+                                speechActivityLauncher.launch(intent)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondary,
+                                contentColor = MaterialTheme.colorScheme.onSecondary
+                            ),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("open_speech_studio_activity_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Open Real-Time Phrase Check")
+                        }
+                    }
                 }
             }
 

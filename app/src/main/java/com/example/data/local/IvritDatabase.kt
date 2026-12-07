@@ -14,10 +14,14 @@ import kotlinx.coroutines.flow.Flow
         HebrewLessonEntity::class,
         HebrewWordEntity::class,
         CachedLessonProgressEntity::class,
+        UserProgressEntity::class,
+        VocabularyListEntity::class,
+        VocabularyListWordCrossRef::class,
         PendingProgressSyncEntity::class,
-        AchievementBadgeEntity::class
+        AchievementBadgeEntity::class,
+        DictionaryEntryEntity::class
     ],
-    version = 4,
+    version = 6,
     exportSchema = false
 )
 abstract class IvritDatabase : RoomDatabase() {
@@ -48,9 +52,24 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
     val cachedLessonsWithWords: Flow<List<CachedLessonWithWords>> = dao.observeCachedLessonsWithWords()
     val offlineCachedLessonCount: Flow<Int> = dao.observeOfflineCachedLessonCount()
     val cachedLessonProgress: Flow<List<CachedLessonProgressEntity>> = dao.observeCachedLessonProgress()
+    val completedLessonsCount: Flow<Int> = dao.observeCompletedLessonsCount()
+    val inProgressLessonsCount: Flow<Int> = dao.observeInProgressLessonsCount()
+    val vocabularyListsWithWords: Flow<List<VocabularyListWithWords>> = dao.observeVocabularyListsWithWords()
     val allWords: Flow<List<HebrewWordEntity>> = dao.observeAllWords()
     val wordsByMastery: Flow<List<HebrewWordEntity>> = dao.observeWordsByMastery()
     val achievements: Flow<List<AchievementBadgeEntity>> = dao.observeAchievements()
+    val allDictionaryEntries: Flow<List<DictionaryEntryEntity>> = dao.observeAllDictionaryEntries()
+    val dictionaryEntryCount: Flow<Int> = dao.observeDictionaryCount()
+    val dictionaryPartsOfSpeech: Flow<List<String>> = dao.observeDictionaryPartsOfSpeech()
+
+    fun observeUserProgress(userId: String): Flow<UserProgressEntity?> =
+        dao.observeUserProgress(userId)
+
+    fun observeVocabularyListWithWords(listId: String): Flow<VocabularyListWithWords?> =
+        dao.observeVocabularyListWithWords(listId)
+
+    fun observeLessonProgressByStatus(status: String): Flow<List<CachedLessonProgressEntity>> =
+        dao.observeLessonProgressByStatus(status)
 
     fun searchVocabularyWords(query: String): Flow<List<HebrewWordEntity>> {
         val trimmed = query.trim()
@@ -59,6 +78,25 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
         } else {
             dao.searchWords(trimmed)
         }
+    }
+
+    fun searchOfflineDictionary(
+        query: String,
+        partOfSpeechFilter: String = "",
+        favoritesOnly: Boolean = false
+    ): Flow<List<DictionaryEntryEntity>> {
+        return dao.searchDictionaryEntries(
+            query = query.trim(),
+            posFilter = partOfSpeechFilter.trim(),
+            favoritesOnly = favoritesOnly
+        )
+    }
+
+    suspend fun getDictionaryEntryById(entryId: String): DictionaryEntryEntity? =
+        dao.getDictionaryEntryById(entryId)
+
+    suspend fun toggleDictionaryBookmark(entryId: String, isFavorite: Boolean) {
+        dao.updateDictionaryFavorite(entryId, isFavorite)
     }
 
     fun observePendingSyncCount(userId: String): Flow<Int> = dao.observePendingSyncCount(userId)
@@ -84,6 +122,9 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
         }
         dao.insertWordsIgnore(CurriculumSeed.words)
         dao.insertAchievementsIgnore(CurriculumSeed.achievements)
+        dao.insertDictionaryEntriesIgnore(DictionarySeed.buildSeedEntries())
+        dao.insertVocabularyListsIgnore(CurriculumSeed.defaultVocabularyLists)
+        dao.insertVocabularyListWordCrossRefsIgnore(CurriculumSeed.defaultVocabularyListWordRefs)
     }
 
     suspend fun getCachedLessonWithWords(lessonId: String): CachedLessonWithWords? =
@@ -144,26 +185,187 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
         )
     }
 
+    suspend fun recordLessonInProgress(
+        lessonId: String,
+        currentExerciseIndex: Int,
+        totalExercises: Int
+    ): CachedLessonProgressEntity {
+        val existing = dao.getCachedLessonProgress(lessonId)
+        val nowMs = System.currentTimeMillis()
+        val isAlreadyCompleted = existing?.completed == true || existing?.status == LessonStatus.COMPLETED
+        val nextStatus = if (isAlreadyCompleted) LessonStatus.COMPLETED else LessonStatus.IN_PROGRESS
+        val updated = CachedLessonProgressEntity(
+            lessonId = lessonId,
+            status = nextStatus,
+            completed = isAlreadyCompleted,
+            bestScorePercent = existing?.bestScorePercent ?: 0,
+            xpEarned = existing?.xpEarned ?: 0,
+            completionsCount = existing?.completionsCount ?: 0,
+            currentExerciseIndex = currentExerciseIndex.coerceAtLeast(0),
+            totalExercises = totalExercises.coerceAtLeast(0),
+            lastCompletedEpochMs = existing?.lastCompletedEpochMs ?: 0L,
+            updatedAtEpochMs = nowMs,
+            pendingCloudSync = existing?.pendingCloudSync ?: false
+        )
+        dao.upsertCachedLessonProgress(updated)
+        return updated
+    }
+
     suspend fun recordLocalLessonCompletion(
         lessonId: String,
         scorePercent: Int,
         xpEarned: Int,
+        totalExercises: Int = 0,
         pendingCloudSync: Boolean = true
     ): CachedLessonProgressEntity {
         val existing = dao.getCachedLessonProgress(lessonId)
         val safeScore = scorePercent.coerceIn(0, 100)
         val safeXp = xpEarned.coerceAtLeast(0)
+        val nowMs = System.currentTimeMillis()
+        val resolvedTotal = if (totalExercises > 0) totalExercises else (existing?.totalExercises ?: 0)
         val updated = CachedLessonProgressEntity(
             lessonId = lessonId,
+            status = LessonStatus.COMPLETED,
             completed = true,
             bestScorePercent = maxOf(existing?.bestScorePercent ?: 0, safeScore),
             xpEarned = (existing?.xpEarned ?: 0) + safeXp,
             completionsCount = (existing?.completionsCount ?: 0) + 1,
-            lastCompletedEpochMs = System.currentTimeMillis(),
+            currentExerciseIndex = resolvedTotal,
+            totalExercises = resolvedTotal,
+            lastCompletedEpochMs = nowMs,
+            updatedAtEpochMs = nowMs,
             pendingCloudSync = pendingCloudSync
         )
         dao.upsertCachedLessonProgress(updated)
         return updated
+    }
+
+    // --- Offline User Progress Persistence ---
+
+    suspend fun getUserProgressSnapshot(userId: String): UserProgressEntity? =
+        dao.getUserProgress(userId)
+
+    suspend fun upsertUserProgressSnapshot(progress: UserProgressEntity) {
+        dao.upsertUserProgress(progress.copy(updatedAtEpochMs = System.currentTimeMillis()))
+    }
+
+    suspend fun recordUserProgressActivity(
+        userId: String,
+        displayName: String = "Hebrew Learner",
+        xpDelta: Int = 0,
+        minutesDelta: Int = 0,
+        currentStreakDays: Int? = null,
+        longestStreakDays: Int? = null,
+        currentUnitId: String? = null,
+        currentLessonId: String? = null,
+        dailyGoalXp: Int? = null,
+        dailyGoalMinutes: Int? = null,
+        lessonsCompletedIncrement: Int = 0,
+        pendingCloudSync: Boolean = false
+    ): UserProgressEntity {
+        val existing = dao.getUserProgress(userId)
+        val words = dao.getAllWordsSnapshot()
+        val learnedCount = words.count { it.masteryLevel >= 1 || it.reviewCount >= 1 }
+        val masteredCount = words.count { it.masteryLevel >= 4 }
+        val todayKey = StreakDataStoreRepository.currentDayKey()
+        val isSameDay = existing?.lastStudyDayKey == todayKey
+        val nextDailyXp = (if (isSameDay) (existing?.dailyXpEarned ?: 0) else 0) + xpDelta.coerceAtLeast(0)
+        val nextDailyMinutes = (if (isSameDay) (existing?.dailyMinutesPracticed ?: 0) else 0) + minutesDelta.coerceAtLeast(0)
+        val nextStreak = currentStreakDays ?: (existing?.currentStreakDays ?: 0)
+        val nextLongest = maxOf(
+            longestStreakDays ?: 0,
+            existing?.longestStreakDays ?: 0,
+            nextStreak
+        )
+        val updated = UserProgressEntity(
+            userId = userId,
+            displayName = displayName.ifBlank { existing?.displayName ?: "Hebrew Learner" },
+            totalXp = (existing?.totalXp ?: 0) + xpDelta.coerceAtLeast(0),
+            currentStreakDays = nextStreak,
+            longestStreakDays = nextLongest,
+            lessonsCompletedCount = (existing?.lessonsCompletedCount ?: 0) + lessonsCompletedIncrement.coerceAtLeast(0),
+            wordsLearnedCount = maxOf(existing?.wordsLearnedCount ?: 0, learnedCount),
+            masteredWordsCount = maxOf(existing?.masteredWordsCount ?: 0, masteredCount),
+            currentUnitId = currentUnitId ?: existing?.currentUnitId ?: "u1_greetings",
+            currentLessonId = currentLessonId ?: existing?.currentLessonId ?: "u1_l1",
+            dailyXpEarned = nextDailyXp,
+            dailyGoalXp = dailyGoalXp ?: existing?.dailyGoalXp ?: 50,
+            dailyMinutesPracticed = nextDailyMinutes,
+            dailyGoalMinutes = dailyGoalMinutes ?: existing?.dailyGoalMinutes ?: 15,
+            lastStudyDayKey = if (xpDelta > 0 || minutesDelta > 0 || lessonsCompletedIncrement > 0) todayKey else (existing?.lastStudyDayKey ?: ""),
+            updatedAtEpochMs = System.currentTimeMillis(),
+            pendingCloudSync = pendingCloudSync
+        )
+        dao.upsertUserProgress(updated)
+        return updated
+    }
+
+    // --- Offline Vocabulary List Management ---
+
+    suspend fun createVocabularyList(
+        title: String,
+        hebrewTitle: String = "",
+        description: String = "",
+        category: String = "Custom",
+        initialWordIds: List<String> = emptyList()
+    ): VocabularyListEntity {
+        ensureSeeded()
+        val nowMs = System.currentTimeMillis()
+        val listId = "list_${nowMs}_${title.trim().lowercase().replace(Regex("[^a-z0-9]+"), "_").take(20)}"
+        val list = VocabularyListEntity(
+            listId = listId,
+            title = title.trim().ifEmpty { "Hebrew Study List" },
+            hebrewTitle = hebrewTitle.trim(),
+            description = description.trim(),
+            category = category.trim().ifEmpty { "Custom" },
+            isSystemDefault = false,
+            isPinned = false,
+            createdAtEpochMs = nowMs,
+            updatedAtEpochMs = nowMs
+        )
+        dao.upsertVocabularyList(list)
+        if (initialWordIds.isNotEmpty()) {
+            val refs = initialWordIds.distinct().mapIndexed { idx, wId ->
+                VocabularyListWordCrossRef(
+                    listId = list.listId,
+                    wordId = wId,
+                    addedAtEpochMs = nowMs,
+                    sortOrder = idx
+                )
+            }
+            dao.insertVocabularyListWordCrossRefsIgnore(refs)
+        }
+        return list
+    }
+
+    suspend fun addWordToVocabularyList(listId: String, wordId: String) {
+        ensureSeeded()
+        val nowMs = System.currentTimeMillis()
+        dao.upsertVocabularyListWordCrossRef(
+            VocabularyListWordCrossRef(
+                listId = listId,
+                wordId = wordId,
+                addedAtEpochMs = nowMs
+            )
+        )
+        dao.updateVocabularyListTimestamp(listId = listId, updatedAtEpochMs = nowMs)
+    }
+
+    suspend fun removeWordFromVocabularyList(listId: String, wordId: String) {
+        dao.removeWordFromVocabularyList(listId, wordId)
+        dao.updateVocabularyListTimestamp(listId = listId, updatedAtEpochMs = System.currentTimeMillis())
+    }
+
+    suspend fun toggleVocabularyListPinned(listId: String, pinned: Boolean) {
+        dao.updateVocabularyListPinned(
+            listId = listId,
+            pinned = pinned,
+            updatedAtEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun deleteVocabularyList(listId: String) {
+        dao.deleteVocabularyListById(listId)
     }
 
     suspend fun addCustomVocabularyWord(
@@ -173,7 +375,8 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
         exampleHebrew: String,
         exampleEnglish: String,
         partOfSpeech: String = "Vocabulary",
-        masteryLevel: Int = 1
+        masteryLevel: Int = 1,
+        targetListId: String = "list_custom"
     ): HebrewWordEntity {
         ensureSeeded()
         val safeHebrew = hebrewWithNiqqud.trim()
@@ -201,6 +404,32 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
             lastReviewedDayKey = StreakDataStoreRepository.currentDayKey()
         )
         dao.upsertWord(customWord)
+        if (targetListId.isNotBlank()) {
+            dao.upsertVocabularyListWordCrossRef(
+                VocabularyListWordCrossRef(
+                    listId = targetListId,
+                    wordId = customWord.wordId
+                )
+            )
+        }
+        dao.upsertDictionaryEntry(
+            DictionaryEntryEntity(
+                entryId = "dict_${customWord.wordId}",
+                wordId = customWord.wordId,
+                hebrewWithNiqqud = customWord.hebrewWithNiqqud,
+                hebrewPlain = customWord.hebrewPlain,
+                transliteration = customWord.transliteration,
+                englishTranslation = customWord.english,
+                definition = "${customWord.partOfSpeech} added to personal study lexicon meaning \"${customWord.english}\".",
+                partOfSpeech = customWord.partOfSpeech,
+                hebrewRoot = "Custom Entry",
+                exampleHebrewNiqqud = customWord.exampleHebrewNiqqud,
+                exampleHebrewPlain = customWord.exampleHebrewPlain,
+                exampleTransliteration = customWord.exampleTransliteration,
+                exampleEnglish = customWord.exampleEnglish,
+                usageNotes = customWord.pronunciationTip
+            )
+        )
         return customWord
     }
 
@@ -235,13 +464,23 @@ class LocalCurriculumRepository(private val dao: IvritDao) {
         cloudLessons.forEach { doc ->
             if (doc.lessonId.isBlank()) return@forEach
             val existing = dao.getCachedLessonProgress(doc.lessonId)
+            val isCompleted = (existing?.completed == true) || doc.completed
+            val mergedStatus = when {
+                isCompleted -> LessonStatus.COMPLETED
+                existing?.status == LessonStatus.IN_PROGRESS -> LessonStatus.IN_PROGRESS
+                else -> LessonStatus.NOT_STARTED
+            }
             val merged = CachedLessonProgressEntity(
                 lessonId = doc.lessonId,
-                completed = (existing?.completed == true) || doc.completed,
+                status = mergedStatus,
+                completed = isCompleted,
                 bestScorePercent = maxOf(existing?.bestScorePercent ?: 0, doc.bestScorePercent.toInt()),
                 xpEarned = maxOf(existing?.xpEarned ?: 0, doc.xpEarned.toInt()),
                 completionsCount = maxOf(existing?.completionsCount ?: 0, doc.completionsCount.toInt()),
+                currentExerciseIndex = existing?.currentExerciseIndex ?: 0,
+                totalExercises = existing?.totalExercises ?: 0,
                 lastCompletedEpochMs = existing?.lastCompletedEpochMs ?: nowMs,
+                updatedAtEpochMs = nowMs,
                 pendingCloudSync = existing?.pendingCloudSync == true
             )
             dao.upsertCachedLessonProgress(merged)

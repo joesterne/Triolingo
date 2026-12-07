@@ -612,5 +612,58 @@ object CurriculumSeed {
             xpBonus = 60
         )
     )
+
+    val defaultVocabularyLists = listOf(
+        VocabularyListEntity(
+            listId = "list_essentials",
+            title = "Core Essentials",
+            hebrewTitle = "מִלּוֹת יְסוֹד",
+            description = "Everyday greetings, thank-yous & polite Hebrew starters",
+            category = "Essentials",
+            isSystemDefault = true,
+            isPinned = true
+        ),
+        VocabularyListEntity(
+            listId = "list_cafe",
+            title = "Tel Aviv Café & Dining",
+            hebrewTitle = "בֵּית קָפֶה",
+            description = "Coffee, pastries, ordering & asking for the bill offline",
+            category = "Dining",
+            isSystemDefault = true,
+            isPinned = false
+        ),
+        VocabularyListEntity(
+            listId = "list_travel",
+            title = "Getting Around Israel",
+            hebrewTitle = "נְסִיעוֹת וְדֶרֶךְ",
+            description = "Directions, stations, time words & quick travel phrases",
+            category = "Travel",
+            isSystemDefault = true,
+            isPinned = false
+        ),
+        VocabularyListEntity(
+            listId = "list_custom",
+            title = "My Saved Study List",
+            hebrewTitle = "הָרְשִׁימָה שֶׁלִּי",
+            description = "Personal words & custom cards saved for offline review",
+            category = "Custom",
+            isSystemDefault = true,
+            isPinned = false
+        )
+    )
+
+    val defaultVocabularyListWordRefs: List<VocabularyListWordCrossRef> by lazy {
+        val refs = mutableListOf<VocabularyListWordCrossRef>()
+        words.filter { it.unitId == "u1_greetings" }.forEachIndexed { idx, w ->
+            refs.add(VocabularyListWordCrossRef(listId = "list_essentials", wordId = w.wordId, sortOrder = idx))
+        }
+        words.filter { it.unitId == "u2_cafe" }.forEachIndexed { idx, w ->
+            refs.add(VocabularyListWordCrossRef(listId = "list_cafe", wordId = w.wordId, sortOrder = idx))
+        }
+        words.filter { it.unitId == "u3_travel" }.forEachIndexed { idx, w ->
+            refs.add(VocabularyListWordCrossRef(listId = "list_travel", wordId = w.wordId, sortOrder = idx))
+        }
+        refs
+    }
 }
 

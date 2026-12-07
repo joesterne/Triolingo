@@ -53,8 +53,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.PlaylistAddCheck
+import com.example.data.local.DictionaryEntryEntity
 import com.example.data.local.HebrewWordEntity
+import com.example.data.local.VocabularyListWithWords
 import com.example.data.remote.WordProgressDoc
+import com.example.ui.components.OfflineHebrewDictionaryComponent
 import com.example.ui.components.SpeakHebrewButton
 import com.example.ui.theme.FrankRuhlLibreFontFamily
 import kotlin.math.roundToInt
@@ -91,8 +98,26 @@ fun VocabularyScreen(
     onPracticeWordPronunciation: (HebrewWordEntity) -> Unit,
     modifier: Modifier = Modifier,
     searchQuery: String? = null,
-    onSearchQueryChange: ((String) -> Unit)? = null
+    onSearchQueryChange: ((String) -> Unit)? = null,
+    dictionaryEntries: List<DictionaryEntryEntity> = emptyList(),
+    dictionaryTotalCount: Int = 0,
+    dictionaryPartsOfSpeech: List<String> = emptyList(),
+    dictionaryQuery: String = "",
+    dictionaryPosFilter: String = "",
+    dictionaryFavoritesOnly: Boolean = false,
+    selectedDictionaryEntryId: String? = null,
+    onDictionaryQueryChange: (String) -> Unit = {},
+    onDictionaryPosFilterSelect: (String) -> Unit = {},
+    onDictionaryToggleFavorites: () -> Unit = {},
+    onDictionarySelectEntry: (DictionaryEntryEntity?) -> Unit = {},
+    onDictionaryToggleBookmark: (DictionaryEntryEntity) -> Unit = {},
+    vocabularyLists: List<VocabularyListWithWords> = emptyList(),
+    selectedVocabularyListId: String? = null,
+    onSelectVocabularyList: (String?) -> Unit = {},
+    onCreateVocabularyList: (title: String, hebrewTitle: String, description: String) -> Unit = { _, _, _ -> },
+    onAddWordToVocabularyList: (listId: String, wordId: String) -> Unit = { _, _ -> }
 ) {
+    var showOfflineDictionary by remember { mutableStateOf(false) }
     var localSearchQuery by remember { mutableStateOf("") }
     val activeSearchQuery = searchQuery ?: localSearchQuery
     val updateSearchQuery: (String) -> Unit = { newQuery ->
@@ -103,6 +128,8 @@ fun VocabularyScreen(
     var searchScope by remember { mutableStateOf(VocabSearchScope.ALL) }
     var selectedFilter by remember { mutableStateOf(VocabMasteryFilter.ALL) }
     var showAddWordDialog by remember { mutableStateOf(false) }
+    var showCreateListDialog by remember { mutableStateOf(false) }
+    var wordForListAssignment by remember { mutableStateOf<HebrewWordEntity?>(null) }
 
     fun effectiveMastery(word: HebrewWordEntity): Int {
         val cloudMastery = (wordProgressMap[word.wordId]?.masteryLevel ?: 0L).toInt()
@@ -121,10 +148,17 @@ fun VocabularyScreen(
         allWords.count { effectiveMastery(it) in 1..3 }
     }
 
-    val filteredWords = remember(allWords, wordProgressMap, activeSearchQuery, searchScope, selectedFilter) {
+    val activeListWordIds = remember(vocabularyLists, selectedVocabularyListId) {
+        selectedVocabularyListId?.let { id ->
+            vocabularyLists.firstOrNull { it.list.listId == id }?.words?.map { it.wordId }?.toSet()
+        }
+    }
+
+    val filteredWords = remember(allWords, wordProgressMap, activeSearchQuery, searchScope, selectedFilter, activeListWordIds) {
         val query = activeSearchQuery.trim().lowercase()
         allWords
             .filter { word ->
+                val matchesList = activeListWordIds == null || word.wordId in activeListWordIds
                 val matchesTerm = word.hebrewWithNiqqud.lowercase().contains(query) ||
                     word.hebrewPlain.lowercase().contains(query) ||
                     word.transliteration.lowercase().contains(query) ||
@@ -146,7 +180,7 @@ fun VocabularyScreen(
                     VocabMasteryFilter.LEARNING -> mastery in 1..3
                     VocabMasteryFilter.NEW -> mastery == 0
                 }
-                matchesQuery && matchesFilter
+                matchesList && matchesQuery && matchesFilter
             }
             .sortedWith(
                 compareByDescending<HebrewWordEntity> { effectiveMastery(it) }
@@ -164,18 +198,112 @@ fun VocabularyScreen(
         )
     }
 
-    Box(
+    if (showCreateListDialog) {
+        CreateVocabularyListDialog(
+            onDismiss = { showCreateListDialog = false },
+            onCreateList = { title, hebrewTitle, description ->
+                onCreateVocabularyList(title, hebrewTitle, description)
+                showCreateListDialog = false
+            }
+        )
+    }
+
+    wordForListAssignment?.let { targetWord ->
+        AssignWordToListDialog(
+            word = targetWord,
+            lists = vocabularyLists,
+            onDismiss = { wordForListAssignment = null },
+            onSelectList = { listId ->
+                onAddWordToVocabularyList(listId, targetWord.wordId)
+                wordForListAssignment = null
+            }
+        )
+    }
+
+    Column(
         modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.TopCenter
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        LazyColumn(
+        // Mode Switcher: Study Deck vs Room-backed Offline Dictionary
+        Row(
             modifier = Modifier
                 .widthIn(max = 680.dp)
-                .fillMaxSize()
-                .testTag("vocabulary_word_list"),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            FilterChip(
+                selected = !showOfflineDictionary,
+                onClick = { showOfflineDictionary = false },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.MenuBook,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = { Text("Study Deck (${allWords.size})") },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("vocab_mode_study_deck")
+            )
+            FilterChip(
+                selected = showOfflineDictionary,
+                onClick = { showOfflineDictionary = true },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    val countSuffix = if (dictionaryTotalCount > 0) " ($dictionaryTotalCount)" else ""
+                    Text("Offline Dictionary$countSuffix")
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("vocab_mode_offline_dictionary")
+            )
+        }
+
+        if (showOfflineDictionary) {
+            OfflineHebrewDictionaryComponent(
+                entries = dictionaryEntries,
+                totalEntryCount = dictionaryTotalCount,
+                partsOfSpeech = dictionaryPartsOfSpeech,
+                query = dictionaryQuery,
+                selectedPosFilter = dictionaryPosFilter,
+                favoritesOnly = dictionaryFavoritesOnly,
+                selectedEntryId = selectedDictionaryEntryId,
+                showNiqqud = showNiqqud,
+                isAudioPlaying = isAudioPlaying,
+                onQueryChange = onDictionaryQueryChange,
+                onPosFilterSelect = onDictionaryPosFilterSelect,
+                onToggleFavoritesOnly = onDictionaryToggleFavorites,
+                onSelectEntry = onDictionarySelectEntry,
+                onToggleBookmark = onDictionaryToggleBookmark,
+                onSpeakHebrew = onSpeakHebrew,
+                onPracticeWordId = { wordId ->
+                    allWords.firstOrNull { it.wordId == wordId }?.let(onPracticeWordPronunciation)
+                },
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxSize()
+                        .testTag("vocabulary_word_list"),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
             item {
                 Card(
                     shape = RoundedCornerShape(24.dp),
@@ -256,7 +384,9 @@ fun VocabularyScreen(
 
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
                         ) {
                             VocabMasteryFilter.entries.forEach { filter ->
                                 FilterChip(
@@ -270,6 +400,55 @@ fun VocabularyScreen(
                                     },
                                     modifier = Modifier.testTag("vocab_filter_${filter.name.lowercase()}")
                                 )
+                            }
+                        }
+
+                        if (vocabularyLists.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .testTag("vocab_lists_strip")
+                            ) {
+                                FilterChip(
+                                    selected = selectedVocabularyListId == null,
+                                    onClick = { onSelectVocabularyList(null) },
+                                    label = {
+                                        Text(
+                                            text = "All Lists",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("vocab_list_chip_all")
+                                )
+                                vocabularyLists.forEach { listWithWords ->
+                                    val listId = listWithWords.list.listId
+                                    FilterChip(
+                                        selected = selectedVocabularyListId == listId,
+                                        onClick = { onSelectVocabularyList(listId) },
+                                        label = {
+                                            Text(
+                                                text = "${listWithWords.list.title} (${listWithWords.words.size})",
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("vocab_list_chip_$listId")
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { showCreateListDialog = true },
+                                    modifier = Modifier.testTag("create_vocab_list_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlaylistAdd,
+                                        contentDescription = "Create offline vocabulary list",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("New List")
+                                }
                             }
                         }
                     }
@@ -303,13 +482,18 @@ fun VocabularyScreen(
                         onSpeakWord = { onSpeakHebrew(word.hebrewWithNiqqud) },
                         onSpeakExample = { onSpeakHebrew(word.exampleHebrewNiqqud) },
                         onUpdateMasteryLevel = { level -> onUpdateMasteryLevel(word.wordId, level) },
-                        onPracticePronunciation = { onPracticeWordPronunciation(word) }
+                        onPracticePronunciation = { onPracticeWordPronunciation(word) },
+                        onSaveToListClick = if (vocabularyLists.isNotEmpty()) {
+                            { wordForListAssignment = word }
+                        } else null
                     )
                 }
             }
 
             item {
                 Spacer(modifier = Modifier.height(24.dp))
+            }
+                }
             }
         }
     }
@@ -430,7 +614,8 @@ private fun VocabularyWordCard(
     onSpeakWord: () -> Unit,
     onSpeakExample: () -> Unit,
     onUpdateMasteryLevel: (Int) -> Unit,
-    onPracticePronunciation: () -> Unit
+    onPracticePronunciation: () -> Unit,
+    onSaveToListClick: (() -> Unit)? = null
 ) {
     val isMastered = masteryLevel >= 4
 
@@ -493,11 +678,27 @@ private fun VocabularyWordCard(
                     )
                 }
 
-                SpeakHebrewButton(
-                    onClick = onSpeakWord,
-                    isPlaying = isAudioPlaying,
-                    label = "Word"
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onSaveToListClick != null) {
+                        IconButton(
+                            onClick = onSaveToListClick,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("save_word_to_list_${word.wordId}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlaylistAdd,
+                                contentDescription = "Save to vocabulary list",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    SpeakHebrewButton(
+                        onClick = onSpeakWord,
+                        isPlaying = isAudioPlaying,
+                        label = "Word"
+                    )
+                }
             }
 
             // Usage Example Box
@@ -769,6 +970,126 @@ private fun AddVocabularyWordDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CreateVocabularyListDialog(
+    onDismiss: () -> Unit,
+    onCreateList: (title: String, hebrewTitle: String, description: String) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var hebrewTitle by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Create Offline Vocabulary List",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("List Title (e.g. Market Phrases)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = hebrewTitle,
+                    onValueChange = { hebrewTitle = it },
+                    label = { Text("Hebrew Label (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreateList(title, hebrewTitle, description) },
+                enabled = title.isNotBlank()
+            ) {
+                Text("Create List")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AssignWordToListDialog(
+    word: HebrewWordEntity,
+    lists: List<VocabularyListWithWords>,
+    onDismiss: () -> Unit,
+    onSelectList: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Save \"${word.english}\" to List",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                lists.forEach { item ->
+                    val alreadyInList = item.words.any { it.wordId == word.wordId }
+                    Surface(
+                        onClick = { onSelectList(item.list.listId) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.list.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "${item.words.size} words",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = if (alreadyInList) Icons.Default.PlaylistAddCheck else Icons.Default.PlaylistAdd,
+                                contentDescription = if (alreadyInList) "Already in list" else "Add to list",
+                                tint = if (alreadyInList) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
             }
         }
     )

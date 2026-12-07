@@ -56,6 +56,7 @@ import com.example.data.local.CachedLessonProgressEntity
 import com.example.data.local.DailyStreakState
 import com.example.data.local.HebrewLessonEntity
 import com.example.data.local.HebrewUnitEntity
+import com.example.data.local.LessonStatus
 import com.example.data.remote.LessonProgressDoc
 import com.example.data.remote.UserStudyProfile
 import com.example.ui.components.DailyGoalSummaryCard
@@ -520,7 +521,10 @@ private fun LessonPathNodeCard(
     horizontalOffset: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit
 ) {
-    val isDone = (progress?.completed == true) || (cachedProgress?.completed == true)
+    val isDone = (progress?.completed == true) ||
+        (cachedProgress?.completed == true) ||
+        (cachedProgress?.status == LessonStatus.COMPLETED)
+    val isInProgress = !isDone && cachedProgress?.status == LessonStatus.IN_PROGRESS
     val bestScore = maxOf(progress?.bestScorePercent ?: 0L, (cachedProgress?.bestScorePercent ?: 0).toLong())
     val pendingSync = cachedProgress?.pendingCloudSync == true
 
@@ -539,8 +543,12 @@ private fun LessonPathNodeCard(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(
-                width = if (isDone) 2.dp else 1.5.dp,
-                color = if (isDone) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline
+                width = if (isDone || isInProgress) 2.dp else 1.5.dp,
+                color = when {
+                    isDone -> MaterialTheme.colorScheme.secondary
+                    isInProgress -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.outline
+                }
             ),
             shadowElevation = 3.dp
         ) {
@@ -607,15 +615,20 @@ private fun LessonPathNodeCard(
                                 )
                             }
                         }
-                        if (isDone) {
-                            Text(
-                                text = if (pendingSync) "Best $bestScore% • Queued" else "Best $bestScore%",
+                        when {
+                            isDone -> Text(
+                                text = if (pendingSync) "Completed ($bestScore%) • Queued" else "Completed • Best $bestScore%",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (pendingSync) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
                                 fontWeight = FontWeight.Bold
                             )
-                        } else {
-                            Text(
+                            isInProgress -> Text(
+                                text = "In Progress (${(cachedProgress?.currentExerciseIndex ?: 0) + 1}/${(cachedProgress?.totalExercises ?: 0).coerceAtLeast(1)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            else -> Text(
                                 text = if (lesson.cachedOffline) "~${lesson.estimatedMinutes} min • Offline" else "~${lesson.estimatedMinutes} min",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

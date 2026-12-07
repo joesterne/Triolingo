@@ -1,6 +1,8 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -15,17 +17,21 @@ import com.example.data.local.DailyStreakState
 import com.example.data.local.IvritDatabase
 import com.example.data.local.LocalCurriculumRepository
 import com.example.data.local.StreakDataStoreRepository
+import com.example.data.local.StreakManager
 import com.example.data.local.SyncOperationType
 import com.example.data.local.SyncQueueStatus
 import com.example.data.local.ThemePreferencesRepository
 import com.example.data.remote.WordProgressDoc
 import com.example.notifications.DailyGoalReminderScheduler
 import com.example.notifications.DailyHebrewReminderWorker
+import com.example.speech.HebrewPhraseComparator
+import com.example.speech.WordMatchStatus
 import com.example.sync.FirestoreProgressSyncWorker
 import com.example.sync.OfflineProgressSyncEngine
 import com.example.sync.ProgressRemoteSyncGateway
 import com.example.sync.ProgressSyncScheduler
 import com.example.ui.state.DailyChallengeGenerator
+import org.robolectric.Robolectric
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -571,6 +577,299 @@ class ExampleRobolectricTest {
         ),
         workerResult
       )
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `hebrew phrase comparator scores exact partial close and missed speech accurately`() {
+    val targetNiqqud = "שָׁלוֹם, מַה נִּשְׁמָע?"
+
+    // 1. Exact spoken Hebrew without niqqud or punctuation
+    val exact = HebrewPhraseComparator.compare(
+      targetPhrase = targetNiqqud,
+      spokenText = "שלום מה נשמע",
+      isFinal = true
+    )
+    assertEquals(100, exact.accuracyPercent)
+    assertTrue(exact.passed)
+    assertEquals(3, exact.matchedWordCount)
+    assertTrue(exact.wordFeedbacks.all { it.status == WordMatchStatus.EXACT_MATCH })
+
+    // 2. Partial real-time match (first 2 words spoken while still listening)
+    val partial = HebrewPhraseComparator.compare(
+      targetPhrase = targetNiqqud,
+      spokenText = "שלום מה",
+      isFinal = false
+    )
+    assertTrue("Partial match accuracy should reflect matched spoken prefix", partial.accuracyPercent >= 80)
+    assertFalse(partial.passed)
+    assertEquals(WordMatchStatus.EXACT_MATCH, partial.wordFeedbacks[0].status)
+    assertEquals(WordMatchStatus.EXACT_MATCH, partial.wordFeedbacks[1].status)
+    assertEquals(WordMatchStatus.PENDING, partial.wordFeedbacks[2].status)
+
+    // 3. Sofit final-letter normalization tolerance (שלומ vs שלום)
+    val sofitScore = HebrewPhraseComparator.computeWordSimilarityPercent("שלום", "שלומ")
+    assertTrue("Sofit variant should score very high (>=95), got $sofitScore", sofitScore >= 95)
+
+    // 4. Missed final utterance flags mismatched words
+    val missed = HebrewPhraseComparator.compare(
+      targetPhrase = targetNiqqud,
+      spokenText = "תודה",
+      isFinal = true
+    )
+    assertFalse(missed.passed)
+    assertTrue(missed.wordFeedbacks.any { it.status == WordMatchStatus.MISSED })
+
+    // 5. Empty speech produces 0% and pending/missed appropriately
+    val emptyLive = HebrewPhraseComparator.compare(
+      targetPhrase = targetNiqqud,
+      spokenText = "",
+      isFinal = false
+    )
+    assertEquals(0, emptyLive.accuracyPercent)
+    assertTrue(emptyLive.wordFeedbacks.all { it.status == WordMatchStatus.PENDING })
+  }
+
+  @Test
+  fun `hebrew pronunciation activity is registered in manifest and launches cleanly with intent extras`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val launchIntent = HebrewPronunciationActivity.createIntent(
+      context = context,
+      hebrewWithNiqqud = "בֹּקֶר טוֹב לְכֻלָּם!",
+      hebrewPlain = "בוקר טוב לכולם!",
+      transliteration = "Boker tov lekulam!",
+      english = "Good morning everyone!",
+      wordId = "w02_boker_tov"
+    )
+
+    // Verify activity resolution & non-exported security posture in manifest
+    val resolved = context.packageManager.resolveActivity(launchIntent, PackageManager.MATCH_DEFAULT_ONLY)
+    assertNotNull("HebrewPronunciationActivity must be registered in AndroidManifest.xml", resolved)
+    assertFalse("HebrewPronunciationActivity should not be exported", resolved!!.activityInfo.exported)
+
+    // Launch via Robolectric ActivityController
+    val controller = Robolectric.buildActivity(HebrewPronunciationActivity::class.java, launchIntent).setup()
+    val activity = controller.get()
+    assertNotNull(activity)
+    assertFalse(activity.isFinishing)
+    controller.pause().stop().destroy()
+  }
+
+  @Test
+  fun `streak manager tracks consecutive app activity days and calculates current and longest streaks`() = runTest {
+    var simulatedToday = "2026-12-29"
+    val testDataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { tempFolder.newFile("test_streak_manager.preferences_pb") }
+    )
+    val streakManager = StreakManager(
+      dataStore = testDataStore,
+      todayDateProvider = { simulatedToday }
+    )
+
+    // Day 1: First app activity -> current 1, longest 1
+    val s1 = streakManager.recordAppActivity()
+    assertEquals(1, s1.currentStreak)
+    assertEquals(1, s1.longestStreak)
+    assertTrue(s1.isActiveToday)
+    assertEquals(1, s1.totalActiveDays)
+
+    // Same-day repeat launch stays idempotent at 1
+    val s1Repeat = streakManager.recordAppActivity()
+    assertEquals(1, s1Repeat.currentStreak)
+    assertEquals(1, s1Repeat.longestStreak)
+    assertEquals(1, s1Repeat.totalActiveDays)
+
+    // Day 2 & Day 3 & Day 4 across year boundary (Dec 30 -> Dec 31 -> Jan 1)
+    simulatedToday = "2026-12-30"
+    assertEquals(2, streakManager.recordAppActivity().currentStreak)
+    simulatedToday = "2026-12-31"
+    assertEquals(3, streakManager.recordAppActivity().currentStreak)
+    simulatedToday = "2027-01-01"
+    val s4 = streakManager.recordAppActivity()
+    assertEquals(4, s4.currentStreak)
+    assertEquals(4, s4.longestStreak)
+    assertEquals(4, s4.totalActiveDays)
+
+    // Next day (Jan 2) before opening app: streak still alive via yesterday (Jan 1)
+    simulatedToday = "2027-01-02"
+    val graceSnapshot = streakManager.streakSnapshotFlow.first()
+    assertEquals(4, graceSnapshot.currentStreak)
+    assertEquals(4, graceSnapshot.longestStreak)
+    assertFalse(graceSnapshot.isActiveToday)
+
+    // Skip Jan 2 -> on Jan 3 current streak resets to 0 while longest streak remains 4
+    simulatedToday = "2027-01-03"
+    val afterGap = streakManager.refreshStreaks()
+    assertEquals(0, afterGap.currentStreak)
+    assertEquals(4, afterGap.longestStreak)
+    assertEquals(0, streakManager.getCurrentStreak())
+    assertEquals(4, streakManager.getLongestStreak())
+
+    // Build a new 5-day streak from Jan 3..Jan 7 -> longest updates to 5
+    streakManager.recordAppActivity("2027-01-03")
+    simulatedToday = "2027-01-04"
+    streakManager.recordAppActivity()
+    simulatedToday = "2027-01-05"
+    streakManager.recordAppActivity()
+    simulatedToday = "2027-01-06"
+    streakManager.recordAppActivity()
+    simulatedToday = "2027-01-07"
+    val s5 = streakManager.recordAppActivity()
+    assertEquals(5, s5.currentStreak)
+    assertEquals(5, s5.longestStreak)
+    assertEquals(9, s5.totalActiveDays)
+  }
+
+  @Test
+  fun `room offline dictionary looks up hebrew definitions translations and example sentences`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      repo.ensureSeeded()
+
+      val totalCount = repo.dictionaryEntryCount.first()
+      assertEquals(60, totalCount)
+
+      // 1. Lookup by plain Hebrew word
+      val shalomHits = repo.searchOfflineDictionary("שלום").first()
+      assertTrue(shalomHits.isNotEmpty())
+      val shalom = shalomHits.first { it.entryId == "dict_w01_shalom" }
+      assertEquals("Hello / Goodbye / Peace", shalom.englishTranslation)
+      assertTrue(shalom.definition.contains("peace", ignoreCase = true))
+      assertEquals("שָׁלוֹם, מַה נִּשְׁמָע?", shalom.exampleHebrewNiqqud)
+      assertEquals("Hello, how's it going?", shalom.exampleEnglish)
+
+      // 2. Lookup by Niqqud Hebrew, transliteration, English definition, and example sentence
+      val savlanutNiqqud = repo.searchOfflineDictionary("סַבְלָנוּת").first()
+      assertEquals(1, savlanutNiqqud.size)
+      assertEquals("Patience", savlanutNiqqud.first().englishTranslation)
+      assertEquals("Patience is a key to success", savlanutNiqqud.first().exampleEnglish)
+
+      val definitionHits = repo.searchOfflineDictionary("coffee beverage").first()
+      assertTrue(definitionHits.any { it.entryId == "dict_w11_kafe" })
+
+      val usageNoteHits = repo.searchOfflineDictionary("cappuccino").first()
+      assertTrue(usageNoteHits.any { it.entryId == "dict_w11_kafe" })
+
+      val exampleSentenceHits = repo.searchOfflineDictionary("train station").first()
+      assertTrue(exampleSentenceHits.any { it.entryId == "dict_w21_eifo" })
+
+      // 3. Part-of-speech filter
+      val verbHits = repo.searchOfflineDictionary(query = "", partOfSpeechFilter = "Verb").first()
+      assertTrue(verbHits.isNotEmpty())
+      assertTrue(verbHits.all { it.partOfSpeech == "Verb" })
+      assertTrue(verbHits.any { it.entryId == "dict_lilmod" })
+
+      // 4. Bookmark persistence & favorites filter
+      repo.toggleDictionaryBookmark("dict_savlanut", true)
+      val favoriteHits = repo.searchOfflineDictionary(query = "", favoritesOnly = true).first()
+      assertEquals(1, favoriteHits.size)
+      assertEquals("dict_savlanut", favoriteHits.first().entryId)
+
+      // 5. Adding a custom vocabulary word indexes it into offline dictionary too
+      val added = repo.addCustomVocabularyWord(
+        hebrewWithNiqqud = "תִּקְוָה",
+        transliteration = "Tikva",
+        englishTranslation = "Hope",
+        exampleHebrew = "יֵשׁ תָּמִיד תִּקְוָה",
+        exampleEnglish = "There is always hope"
+      )
+      val customLookup = repo.searchOfflineDictionary("Tikva").first()
+      assertTrue(customLookup.any { it.wordId == added.wordId && it.englishTranslation == "Hope" })
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `room schema stores user progress vocabulary lists and lesson status locally for offline access`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = Room.inMemoryDatabaseBuilder(context, IvritDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = LocalCurriculumRepository(db.ivritDao())
+      repo.ensureSeeded()
+
+      // 1. User Progress persistence offline
+      val initialProgress = repo.recordUserProgressActivity(
+        userId = "offline_user_1",
+        displayName = "Noam",
+        xpDelta = 40,
+        minutesDelta = 12,
+        currentStreakDays = 4,
+        longestStreakDays = 7,
+        currentUnitId = "u1_greetings",
+        currentLessonId = "u1_l1",
+        lessonsCompletedIncrement = 1,
+        pendingCloudSync = true
+      )
+      assertEquals("offline_user_1", initialProgress.userId)
+      assertEquals(40, initialProgress.totalXp)
+      assertEquals(12, initialProgress.dailyMinutesPracticed)
+      assertEquals(4, initialProgress.currentStreakDays)
+      assertEquals(7, initialProgress.longestStreakDays)
+      assertEquals(1, initialProgress.lessonsCompletedCount)
+      assertTrue(initialProgress.pendingCloudSync)
+
+      val observedUser = repo.observeUserProgress("offline_user_1").first()
+      assertNotNull(observedUser)
+      assertEquals("Noam", observedUser?.displayName)
+
+      // 2. Lesson status lifecycle: NOT_STARTED -> IN_PROGRESS -> COMPLETED
+      val inProgress = repo.recordLessonInProgress(
+        lessonId = "u1_l2",
+        currentExerciseIndex = 2,
+        totalExercises = 5
+      )
+      assertEquals(com.example.data.local.LessonStatus.IN_PROGRESS, inProgress.status)
+      assertFalse(inProgress.completed)
+      assertEquals(2, inProgress.currentExerciseIndex)
+      assertEquals(5, inProgress.totalExercises)
+      assertEquals(1, repo.inProgressLessonsCount.first())
+      assertEquals(1, repo.observeLessonProgressByStatus(com.example.data.local.LessonStatus.IN_PROGRESS).first().size)
+
+      val completed = repo.recordLocalLessonCompletion(
+        lessonId = "u1_l2",
+        scorePercent = 95,
+        xpEarned = 35,
+        totalExercises = 5,
+        pendingCloudSync = true
+      )
+      assertEquals(com.example.data.local.LessonStatus.COMPLETED, completed.status)
+      assertTrue(completed.completed)
+      assertEquals(0, repo.inProgressLessonsCount.first())
+      assertEquals(1, repo.completedLessonsCount.first())
+
+      // 3. Offline Vocabulary Lists + Word membership
+      val seededLists = repo.vocabularyListsWithWords.first()
+      assertEquals(4, seededLists.size)
+      assertTrue(seededLists.any { it.list.listId == "list_essentials" && it.words.isNotEmpty() })
+
+      val createdList = repo.createVocabularyList(
+        title = "Market Phrases",
+        hebrewTitle = "בַּשּׁוּק",
+        description = "Shopping vocabulary for Carmel Market",
+        initialWordIds = listOf("w01_shalom", "w03_toda")
+      )
+      repo.addWordToVocabularyList(createdList.listId, "w11_kafe")
+      repo.toggleVocabularyListPinned(createdList.listId, true)
+
+      val loadedList = repo.observeVocabularyListWithWords(createdList.listId).first()
+      assertNotNull(loadedList)
+      assertTrue(loadedList?.list?.isPinned == true)
+      assertEquals(3, loadedList?.words?.size)
+
+      repo.removeWordFromVocabularyList(createdList.listId, "w03_toda")
+      val afterRemoval = repo.observeVocabularyListWithWords(createdList.listId).first()
+      assertEquals(2, afterRemoval?.words?.size)
+      assertFalse(afterRemoval?.words?.any { it.wordId == "w03_toda" } == true)
     } finally {
       db.close()
     }
